@@ -37,3 +37,13 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# Firebase client configuration is local and must be reviewed before sharing.
+**/google-services.json
+**/GoogleService-Info.plist
+**/*firebase-adminsdk*.json
+
+# Android Release Signing Keys
+**/android/key.properties
+*.jks
+*.keystore
+

@@ -1,0 +1,11 @@
+{
+  "name": "cupback-platform",
+  "version": "1.0.0",
+  "description": "CupBack Enterprise Multi-Tenant Platform",
+  "scripts": {
+    "start": "start_cupback.bat",
+    "backend": "start_backend.bat",
+    "web": "start_web.bat",
+    "dev": "start_cupback.bat"
+  }
+}

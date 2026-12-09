@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+
 import 'core/theme/app_theme.dart';
 import 'core/state/app_state.dart';
 import 'screens/auth/onboarding_screen.dart';
 import 'screens/cafe_portal/cafe_dashboard_screen.dart';
 import 'screens/main_navigation_screen.dart';
+import 'core/navigation/order_tracking_route_observer.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -35,10 +37,7 @@ class _CupBackRootState extends State<CupBackRoot> {
 
   @override
   Widget build(BuildContext context) {
-    return AppStateScope(
-      notifier: _appState,
-      child: const CupBackApp(),
-    );
+    return AppStateScope(notifier: _appState, child: const CupBackApp());
   }
 }
 
@@ -52,31 +51,28 @@ class CupBackApp extends StatelessWidget {
     return MaterialApp(
       title: 'CupBack',
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.lightTheme,
+      theme: AppTheme.getDynamicTheme(appState.activeTheme),
       locale: appState.locale,
-      supportedLocales: const [
-        Locale('ar', 'EG'),
-        Locale('en', 'US'),
-      ],
+      supportedLocales: const [Locale('ar', 'EG'), Locale('en', 'US')],
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
+      navigatorObservers: [orderTrackingRouteObserver],
       home: _resolveHomeScreen(appState),
     );
   }
 
   Widget _resolveHomeScreen(AppState appState) {
-    if (!appState.isLoggedIn) {
-      return const OnboardingScreen();
-    }
-
     if (appState.isBusiness) {
       return const CafeDashboardScreen();
     }
 
-    // Default active customer flow
-    return const MainNavigationScreen();
+    if (appState.isLoggedIn || appState.isGuest) {
+      return const MainNavigationScreen();
+    }
+
+    return const OnboardingScreen();
   }
 }

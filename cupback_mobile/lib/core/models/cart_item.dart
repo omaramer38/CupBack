@@ -24,4 +24,7 @@ class CartItem {
   }) : unitPrice = isFreeReward ? 0.0 : (unitPrice ?? product.price);
 
   double get totalPrice => isFreeReward ? 0.0 : (unitPrice * quantity);
+
+  String get lineKey =>
+      '${product.id}::${selectedSize ?? ''}::${selectedSweetness ?? ''}::${selectedAddOns.join('|')}::${notes?.trim() ?? ''}';
 }

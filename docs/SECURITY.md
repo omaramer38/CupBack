@@ -119,6 +119,10 @@ flowchart TD
 | Staff escalating to manager permissions | Elevation of Privilege | Unauthorized management actions | Low | Permission-based checks (not role-only), `block_customers` permission explicitly assigned | Minimal |
 | Horizontal privilege escalation (customer A accessing customer B's data) | Elevation of Privilege | Privacy breach | Medium | All customer-scoped queries filter by `auth()->id()`, Policy checks on every resource | Low |
 
+Customer push-device registration, refresh, and deletion require a customer bearer session. The server binds each device to the authenticated stable customer ID; phone numbers supplied by a client are never used as ownership proof. Device IDs owned by another customer, unassigned legacy records, and FCM tokens already registered to another device cannot be claimed or reassigned. Logout deletes only the submitted device ID scoped to the session's customer, then revokes that session in the same database transaction; other devices for the customer remain registered.
+
+`/api/events` accepts either an authenticated owner session or a live customer bearer session. Owner events remain café-scoped; customer events are filtered by the stable `customerId` from the authenticated session. Phone headers and query parameters are not authentication, and a requested order ID is not used to authorize the stream. Customer order reads require a live bearer session, and `GET /api/orders/:orderId` returns data only when the order's stable `customerId` matches the authenticated session. A supplied order ID, phone header, phone query parameter, or FCM payload cannot authorize access to another customer's order. Expired sessions cannot establish an SSE connection, and active streams close at their session expiry.
+
 #### 1.4.3 Order Creation
 
 | Threat | Category | Impact | Likelihood | Mitigation | Residual Risk |

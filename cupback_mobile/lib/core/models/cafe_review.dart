@@ -8,6 +8,7 @@ class CafeReview {
   final double rating; // 1.0 to 5.0
   final String comment;
   final List<String> tags;
+  final String ownerReply;
   final DateTime createdAt;
 
   const CafeReview({
@@ -20,6 +21,7 @@ class CafeReview {
     required this.rating,
     required this.comment,
     this.tags = const [],
+    this.ownerReply = '',
     required this.createdAt,
   });
 

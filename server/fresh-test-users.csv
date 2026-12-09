@@ -1,0 +1,5 @@
+﻿"role","name","login","password_or_method","cafe_id","cafe_name"
+"platform_admin","Fresh Test Admin","test-admin@cupback.local","30168E4751-d167b25991","","CupBack Platform"
+"cafe_owner","Fresh Test Cafe Owner","01070000001","F845CE41C6-2bfbf64bb2","cafe_1","مقهى الزيتون"
+"barista","Fresh Test Barista","01080000001","2E5A933405-a39ce778a1","cafe_1","مقهى الزيتون"
+"customer","Fresh Test Client","01090000001","OTP only","",""

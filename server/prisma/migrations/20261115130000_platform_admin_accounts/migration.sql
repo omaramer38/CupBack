@@ -1,0 +1,9 @@
+CREATE TABLE IF NOT EXISTS platform_admin_accounts (
+  id TEXT PRIMARY KEY,
+  email VARCHAR(254) NOT NULL UNIQUE,
+  display_name VARCHAR(150) NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ(6) NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ(6) NOT NULL DEFAULT NOW()
+);

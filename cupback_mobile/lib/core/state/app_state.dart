@@ -1,5 +1,13 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/user_session.dart';
+import '../services/backend_service.dart';
 import '../models/product.dart';
 import '../models/cafe.dart';
 import '../models/cart_item.dart';
@@ -7,112 +15,128 @@ import '../models/order_model.dart';
 import '../models/cafe_review.dart';
 import '../models/cafe_offer.dart';
 import '../models/cafe_customer.dart';
+import '../models/app_config_model.dart';
+import '../models/loyalty_models.dart';
+import '../utils/review_identity.dart';
 import '../localization/app_strings.dart';
+import '../services/push_notification_service.dart';
+import '../services/customer_order_notification_handler.dart';
+import '../services/customer_order_update_service.dart';
 
 class AuthResult {
   final bool success;
   final String? errorMessage;
   final String? infoMessage;
+  final String? challengeId;
+  final String? developmentCode;
+  final int? expiresInSeconds;
+  final int? resendAfterSeconds;
 
   const AuthResult({
     required this.success,
     this.errorMessage,
     this.infoMessage,
+    this.challengeId,
+    this.developmentCode,
+    this.expiresInSeconds,
+    this.resendAfterSeconds,
   });
 }
 
-class AdminCafePartner {
-  final String cafeId;
-  final String cafeName;
-  final String ownerName;
-  final String phone;
-  final String pinCode;
+class AppState extends ChangeNotifier with WidgetsBindingObserver {
+  static final Random _secureRandom = Random.secure();
 
-  const AdminCafePartner({
-    required this.cafeId,
-    required this.cafeName,
-    required this.ownerName,
-    required this.phone,
-    this.pinCode = '1234',
-  });
-}
+  static Map<String, dynamic> buildOrderCachePayload({
+    required List<OrderModel> history,
+    String? activeId,
+    required DateTime cachedAt,
+    Map<String, int>? loyaltySummary,
+  }) {
+    final rows = history
+        .take(2)
+        .map(
+          (order) => {
+            'id': order.id,
+            'cafeId': order.cafeId,
+            'cafeName': order.cafeName,
+            'state': order.backendState ?? order.stateString,
+            'status': order.backendStatus ?? order.statusTextAr,
+            'orderType': order.orderType,
+            'amount': order.total,
+            'createdAt': order.createdAt.toIso8601String(),
+            'hasBeenRated': order.hasBeenRated,
+          },
+        )
+        .toList();
+    return {
+      'history': rows,
+      'cachedAt': cachedAt.toIso8601String(),
+      if (loyaltySummary != null) 'loyaltySummary': loyaltySummary,
+    };
+  }
 
-class AppState extends ChangeNotifier {
+  static String _newRequestId() {
+    final bytes = List<int>.generate(16, (_) => _secureRandom.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+
   Locale _locale = const Locale('ar', 'EG');
-  UserSession? _session = const UserSession(
-    name: 'أحمد محمود',
-    phone: '01012345678',
-    role: UserRole.customer,
-    isActivated: true,
-  );
-
-  // Pre-approved Café partners registered manually by Admin
-  final Map<String, AdminCafePartner> _adminApprovedCafes = {
-    '01012345671': const AdminCafePartner(
-      cafeId: 'cafe_1',
-      cafeName: 'مقهى الزيتون',
-      ownerName: 'كابتن طارق',
-      phone: '01012345671',
-    ),
-    '01098765432': const AdminCafePartner(
-      cafeId: 'cafe_1',
-      cafeName: 'مقهى الزيتون',
-      ownerName: 'كابتن طارق',
-      phone: '01098765432',
-    ),
-    '01011112222': const AdminCafePartner(
-      cafeId: 'cafe_2',
-      cafeName: 'كافيه أروما',
-      ownerName: 'م. محمد',
-      phone: '01011112222',
-    ),
-    '01022223333': const AdminCafePartner(
-      cafeId: 'cafe_3',
-      cafeName: 'مقهى البلدة',
-      ownerName: 'أ. محمود',
-      phone: '01022223333',
-    ),
-    '01033334444': const AdminCafePartner(
-      cafeId: 'cafe_4',
-      cafeName: 'روسترز هب (Roasters)',
-      ownerName: 'شريف كمال',
-      phone: '01033334444',
-    ),
-  };
-
-  // In-memory registered users by phone
-  final Map<String, UserSession> _registeredUsersByPhone = {
-    '01012345678': const UserSession(
-      name: 'أحمد محمود',
-      phone: '01012345678',
-      role: UserRole.customer,
-      isActivated: true,
-    ),
-    '01098765432': const UserSession(
-      name: 'كابتن طارق',
-      phone: '01098765432',
-      role: UserRole.businessOwner,
-      businessName: 'مقهى الزيتون',
-      ownerContactPhone: '01098765432',
-      isActivated: true,
-    ),
-  };
+  UserSession? _session;
+  bool _isGuest = false;
 
   // ---------------------------------------------------------------------------
   // Cafes Catalog (Partner Network)
   // ---------------------------------------------------------------------------
-  late final List<Cafe> _cafes;
+  final List<Cafe> _cafes = [];
+  List<Map<String, dynamic>> _publicAreas = const [];
+  String _selectedCity = '';
+  final BackendService _backendService;
+  StreamSubscription? _liveEventsSubscription;
+  StreamSubscription<String>? _orderUpdateSubscription;
+  StreamSubscription<String>? _orderNotificationOpenSubscription;
+  StreamSubscription<Map<String, String>>? _marketingOpenSubscription;
+  final StreamController<OrderModel> _notificationOrderController =
+      StreamController<OrderModel>.broadcast();
+  final StreamController<Map<String, String>> _marketingNotificationController =
+      StreamController<Map<String, String>>.broadcast();
+  late final CustomerOrderUpdateService _customerOrderUpdates;
+  late final CustomerOrderNotificationHandler _notificationHandler;
+  OrderModel? _pendingNotificationOrder;
+  Map<String, String>? _pendingMarketingNotificationOpen;
+
+  Stream<Map<String, String>> get marketingNotificationRequests =>
+      _marketingNotificationController.stream;
+
+  Map<String, String>? takePendingMarketingNotificationOpen() {
+    final pending = _pendingMarketingNotificationOpen;
+    _pendingMarketingNotificationOpen = null;
+    return pending;
+  }
+
+  Future<String>? _syncInFlight;
+  bool _cafeDirectoryLoaded = false;
+  String? _cafeDirectoryError;
+  final Set<String> _loadedCafeDetails = {};
+  final Map<String, Future<void>> _cafeDetailLoads = {};
+  String? _mostRecentlyOpenedCafeId;
 
   // Favorites
-  final Set<String> _favoriteCafeIds = {'cafe_1'};
+  final Set<String> _favoriteCafeIds = {};
+  final Map<String, int> _favoriteRequestSeq = {};
+  final Set<String> _favoriteInFlightCafes = {};
+  final Set<String> _favoriteDirtyCafes = {};
 
-  // Cafe Order Counts (How many orders customer placed at each specific cafe)
-  final Map<String, int> _cafeOrderCounts = {
-    'cafe_1': 4,
-    'cafe_2': 3,
-    'cafe_3': 2,
-    'cafe_4': 5,
-  };
+  // Loyalty progress is derived from persisted customer order history.
+  String? _pendingOrderIdempotencyKey;
+  String? _pendingOrderSignature;
+  bool _isPlacingOrder = false;
+  bool get isPlacingOrder => _isPlacingOrder;
+  int? get lastBackendStatusCode => _backendService.lastStatusCode;
 
   // Cart
   final List<CartItem> _cart = [];
@@ -123,600 +147,1227 @@ class AppState extends ChangeNotifier {
   OrderModel? _activeOrder;
   final List<OrderModel> _orderHistory = [];
   final List<OrderModel> _cafeOrders = [];
+  final Map<String, int> _loyaltyOrderCounts = {};
+  bool _hasLoadedLoyaltySummary = false;
+  List<CustomerLoyaltyCard> _customerLoyaltyCards = [];
+  final Map<String, CustomerLoyaltyCard> _loyaltyCardByCafeId = {};
+  bool _hasLoadedCustomerLoyaltyCards = false;
+  bool _isLoadingLoyaltyCards = false;
 
   // Admin Configurable Limits & Reviews
   int _adminMaxCafePhotos = 4;
   final List<CafeReview> _reviews = [];
+  String? _customerAuthRestoreError;
 
   // Café Partner Offers & Customers
   final List<CafeOffer> _offers = [];
+  List<CafeOffer> get offers => List.unmodifiable(_offers);
+  bool _isLoadingPublicOffers = false;
+  bool _isLoadingMorePublicOffers = false;
+  bool _hasMorePublicOffers = false;
+  bool _publicOffersLoaded = false;
+  int _publicOffersOffset = 0;
+  static const int _publicOffersPageSize = 25;
+  static const int _maxLoadedPublicOffers = 300;
+  bool get isLoadingPublicOffers => _isLoadingPublicOffers;
+  bool get isLoadingMorePublicOffers => _isLoadingMorePublicOffers;
+  bool get hasMorePublicOffers {
+    final effectiveCap = min(
+      _maxLoadedPublicOffers,
+      offersScreenConfig.maxOffers,
+    );
+    return _hasMorePublicOffers && _offers.length < effectiveCap;
+  }
+
+  bool get publicOffersLoaded => _publicOffersLoaded;
   final List<CafeCustomer> _cafeCustomers = [];
 
-  AppState() {
-    _initCafesData();
-    _initSampleActiveOrder();
-    _initSampleReviews();
-    _initSampleOffers();
-    _initSampleCustomers();
-  }
+  // Platform Dynamic Config & Themes
+  AppConfigModel? _appConfig;
+  Timer? _appConfigRefreshTimer;
+  static final Random _configJitterRandom = Random();
+  AppConfigModel? get appConfig => _appConfig;
+  AppThemeConfig? get activeTheme => _appConfig?.theme;
+  HeroBannerConfig get heroBanner =>
+      _appConfig?.heroBanner ?? const HeroBannerConfig();
+  List<HeroBannerConfig> get visibleBanners => (_appConfig?.banners ?? const [])
+      .where((b) => b.isScheduledNow())
+      .toList();
+  BannerDisplayConfig get bannerConfig =>
+      _appConfig?.bannerConfig ?? const BannerDisplayConfig();
+  SearchConfig get searchConfig => _appConfig?.search ?? const SearchConfig();
+  AppCopyConfig get appCopy => _appConfig?.appCopy ?? const AppCopyConfig();
+  OffersScreenConfig get offersScreenConfig =>
+      _appConfig?.offersScreen ?? const OffersScreenConfig();
+  List<CategoryConfig> get categories =>
+      _appConfig?.categories ??
+      const [
+        CategoryConfig(id: 'all', nameAr: '☕ الكل', nameEn: '☕ All'),
+        CategoryConfig(
+          id: 'v60',
+          nameAr: '✨ قهوة مختصة',
+          nameEn: '✨ Specialty V60',
+        ),
+        CategoryConfig(
+          id: 'cold_brew',
+          nameAr: '❄️ مثلجات وكولد برو',
+          nameEn: '❄️ Iced & Cold Brew',
+        ),
+        CategoryConfig(
+          id: 'espresso',
+          nameAr: '⚡ إسبريسو',
+          nameEn: '⚡ Espresso',
+        ),
+        CategoryConfig(id: 'bakery', nameAr: '🥐 مخبوزات', nameEn: '🥐 Bakery'),
+      ];
+  List<CategoryConfig> get directoryFilters =>
+      _appConfig?.directoryFilters ??
+      const [
+        CategoryConfig(
+          id: 'specialty',
+          nameAr: 'قهوة مختصة',
+          nameEn: 'Specialty Coffee',
+        ),
+        CategoryConfig(
+          id: 'cold_drinks',
+          nameAr: 'مشروبات باردة',
+          nameEn: 'Cold Drinks',
+        ),
+        CategoryConfig(id: 'espresso', nameAr: 'إسبريسو', nameEn: 'Espresso'),
+        CategoryConfig(
+          id: 'bakery',
+          nameAr: 'مخبوزات وحلويات',
+          nameEn: 'Bakery & Desserts',
+        ),
+      ];
 
-  void _initCafesData() {
-    _cafes = [
-      Cafe(
-        id: 'cafe_1',
-        name: 'مقهى الزيتون',
-        nameEn: 'Zeitoun Specialty Coffee',
-        category: 'قهوة مختصة ومخبوزات',
-        location: 'شارع الاستاد، كفر الشيخ',
-        rating: 4.9,
-        reviewsCount: 142,
-        isOpen: true,
-        distance: '800 متر',
-        requiredOrdersForReward: 6,
-        activeOffer: 'خصم 20% على المشروبات الباردة',
-        activeOfferDetails: 'سارٍ على جميع أصناف السبانش لاتيه والكولد برو عند الدفع كاش أو الاستلام من الفرع.',
-        phone: '01012345671',
-        image: 'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=700&auto=format&fit=crop&q=80',
-        logo: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=200&auto=format&fit=crop&q=80',
-        gallery: [
-          'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1442512595331-e89e73853f31?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1517256064527-09c73fc73e38?w=800&auto=format&fit=crop&q=80',
-        ],
-        menu: [
-          const Product(
-            id: 'p1_1',
-            cafeId: 'cafe_1',
-            name: 'سبانش لاتيه مثلج',
-            nameEn: 'Iced Spanish Latte',
-            description: 'إسبريسو غني مع حليب مكثف محلى وحليب بارد ومكعبات ثلج منعشة.',
-            price: 75.0,
-            category: 'مشروبات باردة',
-            image: 'https://images.unsplash.com/photo-1517701604599-bb29b565090c?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p1_2',
-            cafeId: 'cafe_1',
-            name: 'قهوة مقطرة V60 إثيوبي',
-            nameEn: 'Ethiopian V60 Pourover',
-            description: 'محصول إثيوبي فاخر بإيحاءات الفواكه والزهور وتحضير يدوي دقيق.',
-            price: 70.0,
-            category: 'قهوة مختصة',
-            image: 'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p1_3',
-            cafeId: 'cafe_1',
-            name: 'فلات وايت مزدوج',
-            nameEn: 'Double Flat White',
-            description: 'دبل شوت إسبريسو مع طبقة مايكروفوم حليب مخملية وسلسة.',
-            price: 65.0,
-            category: 'إسبريسو وحليب',
-            image: 'https://images.unsplash.com/photo-1577968897966-3d4325b36b61?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p1_4',
-            cafeId: 'cafe_1',
-            name: 'كوكيز شوكولاتة بلجيكية',
-            nameEn: 'Belgian Chocolate Cookies',
-            description: 'كوكيز طازجة دافئة محشوة بقطع شوكولاتة بلجيكية داكنة.',
-            price: 35.0,
-            category: 'مخبوزات وحلويات',
-            image: 'https://images.unsplash.com/photo-1499636136210-6f4ee915583e?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p1_5',
-            cafeId: 'cafe_1',
-            name: 'كرواسون زبدة فرنسي',
-            nameEn: 'French Butter Croissant',
-            description: 'كرواسون مقرمش وهش ومخبوز يومياً بأجود أنواع الزبدة.',
-            price: 40.0,
-            category: 'مخبوزات وحلويات',
-            image: 'https://images.unsplash.com/photo-1555507036-ab1f4038808a?w=500&auto=format&fit=crop&q=80',
-          ),
-        ],
-      ),
-      Cafe(
-        id: 'cafe_2',
-        name: 'كافيه أروما (Aroma)',
-        nameEn: 'Aroma Coffee Lab',
-        category: 'إسبريسو بار ومثلجات',
-        location: 'حي الجامعة، كفر الشيخ',
-        rating: 4.7,
-        reviewsCount: 98,
-        isOpen: true,
-        distance: '1.4 كم',
-        requiredOrdersForReward: 5,
-        activeOffer: 'كوبون مجاني بعد 5 أكواب',
-        activeOfferDetails: 'اطلب 5 مرات واستلم مشروبك السادس مجاناً تماماً من اختيارك.',
-        phone: '01012345672',
-        image: 'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=700&auto=format&fit=crop&q=80',
-        logo: 'https://images.unsplash.com/photo-1534778101976-62847782c213?w=200&auto=format&fit=crop&q=80',
-        gallery: [
-          'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1517256064527-09c73fc73e38?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=800&auto=format&fit=crop&q=80',
-        ],
-        menu: [
-          const Product(
-            id: 'p2_1',
-            cafeId: 'cafe_2',
-            name: 'كورتادو سنجل أوريجن',
-            nameEn: 'Single Origin Cortado',
-            description: 'نسبة متوازنة 1:1 من الإسبريسو القوي والحليب الدافئ المبخر.',
-            price: 60.0,
-            category: 'إسبريسو وحليب',
-            image: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p2_2',
-            cafeId: 'cafe_2',
-            name: 'آيس كراميل ماكياتو',
-            nameEn: 'Iced Caramel Macchiato',
-            description: 'طبقات فانيليا مع حليب بارد وإسبريسو وتزيين صوص كراميل ذهبي.',
-            price: 75.0,
-            category: 'مشروبات باردة',
-            image: 'https://images.unsplash.com/photo-1517256064527-09c73fc73e38?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p2_3',
-            cafeId: 'cafe_2',
-            name: 'أمريكانو مثلج منعش',
-            nameEn: 'Iced Americano',
-            description: 'شوت إسبريسو مزدوج مع ماء مثلج لنكهة قوية ونقية.',
-            price: 50.0,
-            category: 'مشروبات باردة',
-            image: 'https://images.unsplash.com/photo-1517701604599-bb29b565090c?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p2_4',
-            cafeId: 'cafe_2',
-            name: 'تشيز كيك نيويورك بصوص التوت',
-            nameEn: 'Berry Cheesecake',
-            description: 'تشيز كيك كريمية غنية مع صوص توت بري طازج ولذيذ.',
-            price: 65.0,
-            category: 'مخبوزات وحلويات',
-            image: 'https://images.unsplash.com/photo-1533134242443-d4fd215305ad?w=500&auto=format&fit=crop&q=80',
-          ),
-        ],
-      ),
-      Cafe(
-        id: 'cafe_3',
-        name: 'مقهى البلدة',
-        nameEn: 'Balad Café & Lounge',
-        category: 'قهوة عربية وشاي تركي',
-        location: 'شارع الجيش، كفر الشيخ',
-        rating: 4.8,
-        reviewsCount: 110,
-        isOpen: true,
-        distance: '650 متر',
-        requiredOrdersForReward: 6,
-        activeOffer: 'خصم 15% على إجمالي الفاتورة',
-        activeOfferDetails: 'خصم فوري عند تسجيل الرميات واستلام الطلب من الكافيه.',
-        phone: '01012345673',
-        image: 'https://images.unsplash.com/photo-1442512595331-e89e73853f31?w=700&auto=format&fit=crop&q=80',
-        logo: 'https://images.unsplash.com/photo-1511920170033-f8396924c348?w=200&auto=format&fit=crop&q=80',
-        gallery: [
-          'https://images.unsplash.com/photo-1442512595331-e89e73853f31?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1511920170033-f8396924c348?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1507133750040-4a8f57021571?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=800&auto=format&fit=crop&q=80',
-        ],
-        menu: [
-          const Product(
-            id: 'p3_1',
-            cafeId: 'cafe_3',
-            name: 'قهوة تركي مخصوصة بالهيل',
-            nameEn: 'Turkish Cardamom Coffee',
-            description: 'بن محمص طازج ومطحون مع هيل أخضر على الرمل الساخن.',
-            price: 35.0,
-            category: 'قهوة تقليدية',
-            image: 'https://images.unsplash.com/photo-1511920170033-f8396924c348?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p3_2',
-            cafeId: 'cafe_3',
-            name: 'شاي كرك بالحليب والبهارات',
-            nameEn: 'Spiced Karak Tea',
-            description: 'شاي ثقيل مطبوخ بالحليب المركز مع حب الهال والزعفران.',
-            price: 35.0,
-            category: 'شاي ومشروبات دافئة',
-            image: 'https://images.unsplash.com/photo-1576092768241-dec231879fc3?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p3_3',
-            cafeId: 'cafe_3',
-            name: 'لاتيه بندق دافئ',
-            nameEn: 'Hazelnut Warm Latte',
-            description: 'إسبريسو وحليب مبخر مع نكهة البندق المحمص الفاخرة.',
-            price: 60.0,
-            category: 'إسبريسو وحليب',
-            image: 'https://images.unsplash.com/photo-1534778101976-62847782c213?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p3_4',
-            cafeId: 'cafe_3',
-            name: 'وافل كريسبي نوتيلا وموز',
-            nameEn: 'Nutella Banana Waffle',
-            description: 'وافل بلجيكي مقرمش مغطى بشوكولاتة نوتيلا وشرائح موز.',
-            price: 70.0,
-            category: 'مخبوزات وحلويات',
-            image: 'https://images.unsplash.com/photo-1562376552-0d160a2f238d?w=500&auto=format&fit=crop&q=80',
-          ),
-        ],
-      ),
-      Cafe(
-        id: 'cafe_4',
-        name: 'روسترز هب (Roasters)',
-        nameEn: 'Roasters Hub Coffee',
-        category: 'محمصة حبوب بن طازجة',
-        location: 'شارع النبوي المهندس، كفر الشيخ',
-        rating: 4.9,
-        reviewsCount: 215,
-        isOpen: false,
-        distance: '2.1 كم',
-        requiredOrdersForReward: 6,
-        activeOffer: 'كوبون خصم 25% ترحيبي',
-        activeOfferDetails: 'كوبون ترحيبي خاص بزبائن CupBack عند أول طلب من المحمصة.',
-        phone: '01012345674',
-        image: 'https://images.unsplash.com/photo-1507133750040-4a8f57021571?w=700&auto=format&fit=crop&q=80',
-        logo: 'https://images.unsplash.com/photo-1447933601403-0c6688de566e?w=200&auto=format&fit=crop&q=80',
-        gallery: [
-          'https://images.unsplash.com/photo-1507133750040-4a8f57021571?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1447933601403-0c6688de566e?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=800&auto=format&fit=crop&q=80',
-          'https://images.unsplash.com/photo-1518832553480-cd0e625ed3e6?w=800&auto=format&fit=crop&q=80',
-        ],
-        menu: [
-          const Product(
-            id: 'p4_1',
-            cafeId: 'cafe_4',
-            name: 'كولد برو منقوع 18 ساعة',
-            nameEn: '18-hr Cold Brew',
-            description: 'مستخلص ببطء على البارد لنكهة ناعمة وحمضية خفيفة جداً.',
-            price: 80.0,
-            category: 'مشروبات باردة',
-            image: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p4_2',
-            cafeId: 'cafe_4',
-            name: 'قهوة مقطرة كيمكس (Chemex)',
-            nameEn: 'Chemex Pourover',
-            description: 'تحضير فلتر سميك لنقاء استثنائي يبرز كل نوتات المحصول.',
-            price: 75.0,
-            category: 'قهوة مختصة',
-            image: 'https://images.unsplash.com/photo-1518832553480-cd0e625ed3e6?w=500&auto=format&fit=crop&q=80',
-          ),
-          const Product(
-            id: 'p4_3',
-            cafeId: 'cafe_4',
-            name: 'دوناتس فستق حلبي',
-            nameEn: 'Pistachio Glazed Donut',
-            description: 'دونات هشة طازجة مغطاة بكريمة فستق طبيعية غنية.',
-            price: 45.0,
-            category: 'مخبوزات وحلويات',
-            image: 'https://images.unsplash.com/photo-1527515862127-a4fc05baf7a5?w=500&auto=format&fit=crop&q=80',
-          ),
-        ],
-      ),
-    ];
-  }
-
-  void _initSampleActiveOrder() {
-    final zeitoun = _cafes.first;
-    _activeOrder = OrderModel(
-      id: '1042',
-      cafeId: zeitoun.id,
-      cafeName: zeitoun.name,
-      customerName: 'أحمد محمود',
-      customerPhone: '01012345678',
-      customerNotes: 'تسخين الكوكيز لو سمحت واستلام بدون سكر إضافي',
-      items: [
-        CartItem(product: zeitoun.menu[0], quantity: 1), // Iced Spanish Latte (75)
-        CartItem(product: zeitoun.menu[3], quantity: 1), // Cookies (35)
-      ],
-      subtotal: 110.0,
-      discount: 0.0,
-      total: 110.0,
-      orderType: 'استلام من الكافيه (Pickup)',
-      paymentMethod: 'كاش عند الاستلام',
-      status: OrderStatus.preparing,
-      createdAt: DateTime.now().subtract(const Duration(minutes: 6)),
-      estimatedMinutesRemaining: 9,
+  bool isSectionVisible(String sectionId) {
+    if (_appConfig?.sections == null) return true;
+    final sec = _appConfig!.sections.firstWhere(
+      (s) => s.id == sectionId,
+      orElse: () => const SectionConfig(id: '', name: '', isVisible: true),
     );
+    return sec.isVisible;
+  }
 
-    _cafeOrders.addAll([
-      OrderModel(
-        id: '1043',
-        cafeId: zeitoun.id,
-        cafeName: zeitoun.name,
-        customerName: 'محمد عبد الله',
-        customerPhone: '01077778888',
-        customerNotes: 'مشروب بارد جداً وبدون سكر - استلام سريع',
-        items: [
-          CartItem(
-            product: zeitoun.menu[0],
-            quantity: 2,
-            discountLabel: 'خصم 20% على المشروبات الباردة (-30 ج.م)',
-          ), // 2x Spanish Latte
-        ],
-        subtotal: 150.0,
-        discount: 30.0,
-        total: 120.0,
-        discountReason: 'خصم ترويجي 20% على المشروبات الباردة',
-        discountedItemName: 'سبانش لاتيه مثلج',
-        orderType: 'استلام من الكافيه (Pickup)',
-        paymentMethod: 'كاش عند الاستلام',
-        status: OrderStatus.received,
-        createdAt: DateTime.now().subtract(const Duration(minutes: 2)),
-        estimatedMinutesRemaining: 14,
-      ),
-      _activeOrder!,
-      OrderModel(
-        id: '1041',
-        cafeId: zeitoun.id,
-        cafeName: zeitoun.name,
-        customerName: 'سارة إبراهيم',
-        customerPhone: '01066667777',
-        customerNotes: 'مكافأة ولاء مجانية 🎁 (استبدال الكوب السادس المجاني)',
-        items: [
-          CartItem(
-            product: zeitoun.menu[2],
-            quantity: 1,
-            isFreeReward: true,
-            discountLabel: 'كوب مجاني بالكامل 🎁',
-          ), // Flat White
-        ],
-        subtotal: 65.0,
-        discount: 65.0,
-        total: 0.0,
-        discountReason: 'مكافأة ولاء: الكوب السادس مجاني بالكامل (خصم 100%)',
-        discountedItemName: 'فلات وايت مزدوج',
-        orderType: 'استلام من الكافيه (Pickup)',
-        paymentMethod: 'كوبون ولاء مجاني',
-        status: OrderStatus.ready,
-        createdAt: DateTime.now().subtract(const Duration(minutes: 18)),
-        estimatedMinutesRemaining: 0,
-      ),
-      OrderModel(
-        id: '1040',
-        cafeId: zeitoun.id,
-        cafeName: zeitoun.name,
-        customerName: 'كريم عادل',
-        customerPhone: '01055554444',
-        items: [
-          CartItem(product: zeitoun.menu[1], quantity: 1), // V60 Pourover
-        ],
-        subtotal: 70.0,
-        discount: 0.0,
-        total: 70.0,
-        orderType: 'تناول في الكافيه (Dine-in)',
-        paymentMethod: 'كاش عند الاستلام',
-        status: OrderStatus.completed,
-        createdAt: DateTime.now().subtract(const Duration(minutes: 45)),
-        estimatedMinutesRemaining: 0,
-        hasBeenRated: true,
-      ),
-      OrderModel(
-        id: '1039',
-        cafeId: zeitoun.id,
-        cafeName: zeitoun.name,
-        customerName: 'منى مصطفى',
-        customerPhone: '01099990000',
-        items: [
-          CartItem(product: zeitoun.menu[2], quantity: 2), // 2x Flat White
-        ],
-        subtotal: 130.0,
-        discount: 0.0,
-        total: 130.0,
-        orderType: 'استلام من الكافيه (Pickup)',
-        paymentMethod: 'كاش عند الاستلام',
-        status: OrderStatus.completed,
-        createdAt: DateTime.now().subtract(const Duration(hours: 1, minutes: 20)),
-        estimatedMinutesRemaining: 0,
-        hasBeenRated: true,
-      ),
+  String? getSectionTitle(
+    String sectionId, {
+    String? fallback,
+    bool isArabic = true,
+  }) {
+    if (_appConfig?.sections == null) return fallback;
+    final sec = _appConfig!.sections.firstWhere(
+      (s) => s.id == sectionId,
+      orElse: () =>
+          SectionConfig(id: '', name: '', title: fallback, isVisible: true),
+    );
+    return sec.localizedTitle(isArabic, fallback: fallback);
+  }
+
+  int getSectionItemCount(String sectionId, {int fallback = 4}) {
+    if (_appConfig?.sections == null) return fallback;
+    final section = _appConfig!.sections.firstWhere(
+      (item) => item.id == sectionId,
+      orElse: () => SectionConfig(id: '', name: '', itemCount: fallback),
+    );
+    return section.itemCount.clamp(1, 24).toInt();
+  }
+
+  List<SectionConfig> get orderedHomeSections {
+    final fallbackSections = const AppConfigModel().sections;
+    final configured = _appConfig?.sections;
+    if (configured == null || configured.isEmpty) {
+      return fallbackSections;
+    }
+    final byId = {for (final sec in configured) sec.id: sec};
+    final merged = <SectionConfig>[...configured];
+    for (final def in fallbackSections) {
+      if (!byId.containsKey(def.id)) {
+        merged.add(def);
+      }
+    }
+    final indexed = merged.asMap().entries.toList();
+    indexed.sort((a, b) {
+      final orderA = a.value.order > 0 ? a.value.order : (1000 + a.key);
+      final orderB = b.value.order > 0 ? b.value.order : (1000 + b.key);
+      return orderA.compareTo(orderB);
+    });
+    return indexed.map((entry) => entry.value).toList(growable: false);
+  }
+
+  Future<void> refreshAppConfig() async {
+    try {
+      final config = await _backendService.fetchAppConfig();
+      if (config != null) {
+        _appConfig = config;
+        notifyListeners();
+        final activePins = config.offersScreen.activePinnedOfferIds;
+        if (activePins.isNotEmpty) {
+          final loadedOfferIds = _offers.map((o) => o.id).toSet();
+          if (activePins.any((id) => !loadedOfferIds.contains(id))) {
+            unawaited(refreshPublicOffers());
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  AppState({
+    BackendService? backendService,
+    bool skipInitialSync = false,
+  }) : _backendService = backendService ?? BackendService() {
+    _customerOrderUpdates = CustomerOrderUpdateService(
+      loadOrder: _loadCustomerOrder,
+      onOrder: _applyCustomerOrderUpdate,
+      onError: (error, stackTrace) {
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: error,
+            stack: stackTrace,
+            library: 'customer order synchronization',
+          ),
+        );
+      },
+    );
+    _notificationHandler = CustomerOrderNotificationHandler(
+      updates: _customerOrderUpdates,
+      onOpenOrder: _queueNotificationOrder,
+    );
+    WidgetsBinding.instance.addObserver(this);
+    _orderUpdateSubscription = PushNotificationService.orderUpdateSignals
+        .listen(_handleForegroundOrderSignal);
+    _orderNotificationOpenSubscription = PushNotificationService
+        .orderNotificationOpens
+        .listen(_handleOrderNotificationOpen);
+    _marketingOpenSubscription = PushNotificationService
+        .marketingNotificationOpens
+        .listen(_queueMarketingNotificationOpen);
+    if (!skipInitialSync) {
+      unawaited(_hydrateFromLocalCache());
+      unawaited(refreshAppConfig());
+      unawaited(refreshPublicOffers());
+      unawaited(refreshPublicAreas());
+      unawaited(_restoreCustomerSession());
+      _initLiveSync();
+    }
+  }
+
+  @visibleForTesting
+  void setCustomerSessionForTest(UserSession? session) {
+    _session = session;
+  }
+
+  Future<void> _hydrateFromLocalCache() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedCity = prefs.getString('cupback:selected_city');
+      if (savedCity != null && savedCity.trim().isNotEmpty) {
+        _selectedCity = savedCity.trim();
+      }
+      final cachedConfig = await _backendService.getCachedAppConfig();
+      if (cachedConfig != null && _appConfig == null) {
+        _appConfig = cachedConfig;
+      }
+      final cachedCafes = await _backendService.getCachedCafes();
+      if (cachedCafes != null && _cafes.isEmpty) {
+        _cafes.addAll(cachedCafes);
+        _cafeDirectoryLoaded = true;
+      }
+      final cachedOffers = await _backendService.getCachedPublicOffers();
+      if (cachedOffers != null && _offers.isEmpty) {
+        _offers.addAll(cachedOffers);
+        _publicOffersLoaded = true;
+      }
+      final cachedAreas = await _backendService.getCachedPublicJson(
+        '/public/areas',
+      );
+      if (cachedAreas is Map &&
+          cachedAreas['data'] is List &&
+          _publicAreas.isEmpty) {
+        _publicAreas = (cachedAreas['data'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where((e) => e['isActive'] != false)
+            .toList(growable: false);
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> refreshPublicAreas() async {
+    try {
+      final areas = await _backendService.getPublicAreas();
+      if (areas.isNotEmpty) {
+        _publicAreas = areas;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> setSelectedCity(String city) async {
+    _selectedCity = city.trim();
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_selectedCity.isEmpty) {
+        await prefs.remove('cupback:selected_city');
+      } else {
+        await prefs.setString('cupback:selected_city', _selectedCity);
+      }
+    } catch (_) {}
+  }
+
+  void enterGuestMode() {
+    _isGuest = true;
+    notifyListeners();
+  }
+
+  void exitGuestMode() {
+    _isGuest = false;
+    notifyListeners();
+  }
+
+  Future<void> _restoreCustomerSession() async {
+    try {
+      final customer = await _backendService.restoreCustomerSession();
+      if (customer == null) return;
+      _session = _customerSessionFromMap(customer);
+      await _loadFavoriteCafes();
+      _backendService.refreshLiveEventsAuthentication(connect: false);
+      unawaited(PushNotificationService.initialize());
+      await _restoreCachedOrders();
+      await syncCustomerActiveOrder(refreshHistory: true);
+      _syncSsePolicy();
+      notifyListeners();
+    } on PlatformException {
+      _session = null;
+      _customerAuthRestoreError = _locale.languageCode == 'ar'
+          ? 'تعذر استعادة جلسة الحساب من التخزين الآمن.'
+          : 'The customer session could not be restored from secure storage.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> _loadFavoriteCafes() async {
+    _favoriteCafeIds
+      ..clear()
+      ..addAll(await _backendService.getFavoriteCafes());
+  }
+
+  UserSession _customerSessionFromMap(Map<String, dynamic> customer) {
+    return UserSession(
+      id: customer['id']?.toString(),
+      name: customer['name']?.toString() ?? '',
+      phone: customer['phone']?.toString() ?? '',
+      role: UserRole.customer,
+      isActivated: customer['phoneVerified'] == true,
+      createdAt: DateTime.tryParse(customer['createdAt']?.toString() ?? ''),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _appConfigRefreshTimer?.cancel();
+    _liveEventsSubscription?.cancel();
+    _orderUpdateSubscription?.cancel();
+    _orderNotificationOpenSubscription?.cancel();
+    _marketingOpenSubscription?.cancel();
+    _notificationOrderController.close();
+    _marketingNotificationController.close();
+    _customerOrderUpdates.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(refreshAppConfig());
+      unawaited(refreshPublicOffers());
+      if (_customerOrderUpdates.isTracking) {
+        unawaited(_customerOrderUpdates.resume());
+      } else if (isCustomer) {
+        unawaited(syncCustomerActiveOrder(refreshHistory: true));
+      }
+      _syncSsePolicy();
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _customerOrderUpdates.pause();
+      _backendService.stopLiveEventsStream();
+    }
+  }
+
+  Future<void> handleLiveReconnect() async {
+    final ownerCafe = _backendService.ownerCafeId;
+    if (ownerCafe != null) {
+      await refreshOwnerData(ownerCafe);
+      notifyListeners();
+      return;
+    }
+    final cafeId = _mostRecentlyOpenedCafeId;
+    await Future.wait([
+      syncCustomerActiveOrder(refreshHistory: true),
+      _syncWithBackend(includeOrderSync: false),
+      if (cafeId != null) loadCafeDetails(cafeId, refresh: true),
     ]);
   }
 
-  void _initSampleReviews() {
-    _reviews.addAll([
-      CafeReview(
-        id: 'rev_1',
-        cafeId: 'cafe_1',
-        cafeName: 'مقهى الزيتون',
-        orderId: '1038',
-        customerName: 'كريم عادل',
-        customerPhone: '01055554444',
-        rating: 5.0,
-        comment: 'السبانش لاتيه هنا عالمي والتغليف ممتاز جداً! الاستلام كان سريع وما أخدش دقيقتين.',
-        tags: const ['☕ قهوة مظبوطة', '⚡ سرعة استلام', '👨‍🍳 باريستا محترف'],
-        createdAt: DateTime.now().subtract(const Duration(hours: 3)),
-      ),
-      CafeReview(
-        id: 'rev_2',
-        cafeId: 'cafe_1',
-        cafeName: 'مقهى الزيتون',
-        orderId: '1029',
-        customerName: 'سارة إبراهيم',
-        customerPhone: '01066667777',
-        rating: 4.8,
-        comment: 'المكان رايق جداً والديكور ممتاز، والـ V60 الإثيوبي نكهتها واضحة ونظيفة.',
-        tags: const ['☕ قهوة مظبوطة', '🤍 تعامل راقي'],
-        createdAt: DateTime.now().subtract(const Duration(days: 1)),
-      ),
-      CafeReview(
-        id: 'rev_3',
-        cafeId: 'cafe_2',
-        cafeName: 'كافيه أروما (Aroma)',
-        orderId: '1015',
-        customerName: 'محمد سامح',
-        customerPhone: '01088889999',
-        rating: 4.7,
-        comment: 'الكورتادو مظبوط والتعامل لطيف، بس كان في زحمة شوية وقت الظهر.',
-        tags: const ['☕ قهوة مظبوطة', '🥐 طازج ولذيذ'],
-        createdAt: DateTime.now().subtract(const Duration(days: 2)),
-      ),
-      CafeReview(
-        id: 'rev_4',
-        cafeId: 'cafe_3',
-        cafeName: 'مقهى البلدة',
-        orderId: '1004',
-        customerName: 'عمر خالد',
-        customerPhone: '01022221111',
-        rating: 4.9,
-        comment: 'أحلى قهوة تركي ع الرمل مع هيل ممكن تدوقها، والوافل سخن ومقرمش.',
-        tags: const ['☕ قهوة مظبوطة', '🥐 طازج ولذيذ', '🤍 تعامل راقي'],
-        createdAt: DateTime.now().subtract(const Duration(days: 3)),
-      ),
-    ]);
+  void _syncSsePolicy() {
+    final shouldKeepSseOpen = isBusiness || (isCustomer && activeOrder != null);
+    if (!shouldKeepSseOpen) {
+      _backendService.stopLiveEventsStream();
+      return;
+    }
+    _backendService.startLiveEventsStream(
+      onReconnected: () {
+        unawaited(handleLiveReconnect());
+      },
+    );
   }
 
-  void _initSampleOffers() {
-    _offers.addAll([
-      CafeOffer(
-        id: 'off_1',
-        cafeId: 'cafe_1',
-        title: 'عرض الولاء: كوب مجاني بالكامل 🎁',
-        description: 'اجمع 6 أكواب واستلم مشروبك السابع مجاناً من أي صنف في المنيو.',
-        requiredCups: 6,
-        discountType: OfferDiscountType.freeItem,
-        discountValue: 0.0,
-        scope: OfferScope.entireMenu,
-        targetAudience: OfferTargetAudience.loyalOnly,
-        isActive: true,
-        createdAt: DateTime.now().subtract(const Duration(days: 10)),
-      ),
-      CafeOffer(
-        id: 'off_2',
-        cafeId: 'cafe_1',
-        title: 'عرض ترحيبي: خصم 25% للزبائن الجدد 🔥',
-        description: 'خصم فوري 25% على أول أوردر لأي زبون جديد في الكافيه.',
-        requiredCups: 0,
-        discountType: OfferDiscountType.percentage,
-        discountValue: 25.0,
-        scope: OfferScope.entireMenu,
-        targetAudience: OfferTargetAudience.newCustomersOnly,
-        isActive: true,
-        createdAt: DateTime.now().subtract(const Duration(days: 5)),
-      ),
-      CafeOffer(
-        id: 'off_3',
-        cafeId: 'cafe_1',
-        title: 'خصم 20% على المشروبات الباردة ❄️',
-        description: 'خصم خاص على جميع أصناف السبانش لاتيه والكولد برو.',
-        requiredCups: 0,
-        discountType: OfferDiscountType.percentage,
-        discountValue: 20.0,
-        scope: OfferScope.specificCategory,
-        targetCategory: 'مشروبات باردة',
-        targetAudience: OfferTargetAudience.allCustomers,
-        isActive: true,
-        createdAt: DateTime.now().subtract(const Duration(days: 2)),
-      ),
-      CafeOffer(
-        id: 'off_4',
-        cafeId: 'cafe_2',
-        title: 'كوبون مجاني بعد 5 أكواب ☕',
-        description: 'استلم مشروبك السادس مجاناً من اختيارك.',
-        requiredCups: 5,
-        discountType: OfferDiscountType.freeItem,
-        discountValue: 0.0,
-        scope: OfferScope.entireMenu,
-        targetAudience: OfferTargetAudience.loyalOnly,
-        isActive: true,
-        createdAt: DateTime.now().subtract(const Duration(days: 14)),
-      ),
-    ]);
+  void _initLiveSync() {
+    unawaited(_syncWithBackend());
+    _syncSsePolicy();
+    _appConfigRefreshTimer?.cancel();
+    _liveEventsSubscription?.cancel();
+    _liveEventsSubscription = _backendService.liveEvents.listen((event) {
+      _handleLiveEvent(event);
+    });
   }
 
-  void _initSampleCustomers() {
-    _cafeCustomers.addAll([
-      CafeCustomer(
-        id: 'cust_1',
-        name: 'أحمد محمود',
-        phone: '01012345678',
-        totalOrders: 8,
-        stampsCount: 4,
-        totalSpent: 620.0,
-        isVip: true,
-        lastVisit: DateTime.now().subtract(const Duration(minutes: 45)),
-      ),
-      CafeCustomer(
-        id: 'cust_2',
-        name: 'كريم عادل',
-        phone: '01055554444',
-        totalOrders: 5,
-        stampsCount: 5,
-        totalSpent: 390.0,
-        isVip: true,
-        lastVisit: DateTime.now().subtract(const Duration(hours: 3)),
-      ),
-      CafeCustomer(
-        id: 'cust_3',
-        name: 'سارة إبراهيم',
-        phone: '01066667777',
-        totalOrders: 3,
-        stampsCount: 3,
-        totalSpent: 215.0,
-        isVip: false,
-        lastVisit: DateTime.now().subtract(const Duration(days: 1)),
-      ),
-      CafeCustomer(
-        id: 'cust_4',
-        name: 'محمد عبد الله',
-        phone: '01077778888',
-        totalOrders: 1,
-        stampsCount: 1,
-        totalSpent: 85.0,
-        isVip: false,
-        lastVisit: DateTime.now().subtract(const Duration(days: 2)),
-      ),
-      CafeCustomer(
-        id: 'cust_5',
-        name: 'منى مصطفى',
-        phone: '01099990000',
-        totalOrders: 1,
-        stampsCount: 1,
-        totalSpent: 75.0,
-        isVip: false,
-        lastVisit: DateTime.now().subtract(const Duration(days: 4)),
-      ),
-    ]);
+  /// Public trigger to pull latest cafe data, menu & branding from backend
+  Future<String> syncWithBackend() async {
+    return await _syncWithBackend();
+  }
+
+  Future<Cafe?> fetchCafeById(String cafeId) async {
+    final existingIdx = _cafes.indexWhere((c) => c.id == cafeId);
+    if (existingIdx >= 0 && _loadedCafeDetails.contains(cafeId)) {
+      return _cafes[existingIdx];
+    }
+    final remote = await _backendService.fetchCafe(cafeId);
+    if (remote != null) {
+      final idx = _cafes.indexWhere((c) => c.id == cafeId);
+      if (idx >= 0) {
+        _cafes[idx] = remote;
+      } else {
+        _cafes.add(remote);
+      }
+      _loadedCafeDetails.add(cafeId);
+      notifyListeners();
+      return remote;
+    }
+    return existingIdx >= 0 ? _cafes[existingIdx] : null;
+  }
+
+  bool isCafeDetailsLoaded(String cafeId) =>
+      _loadedCafeDetails.contains(cafeId);
+
+  bool isCafeDetailsLoading(String cafeId) =>
+      _cafeDetailLoads.containsKey(cafeId);
+
+  Future<void> loadCafeDetails(String cafeId, {bool refresh = false}) {
+    _mostRecentlyOpenedCafeId = cafeId;
+    final pending = _cafeDetailLoads[cafeId];
+    if (pending != null) return pending;
+    if (!refresh && _loadedCafeDetails.contains(cafeId)) return Future.value();
+    final load = () async {
+      final remote = await _backendService.fetchCafe(cafeId);
+      if (remote == null) return;
+      final index = _cafes.indexWhere((cafe) => cafe.id == cafeId);
+      if (index >= 0) {
+        _cafes[index] = remote;
+      } else {
+        _cafes.add(remote);
+      }
+      _loadedCafeDetails.add(cafeId);
+    }();
+    _cafeDetailLoads[cafeId] = load;
+    notifyListeners();
+    return load.whenComplete(() {
+      _cafeDetailLoads.remove(cafeId);
+      notifyListeners();
+    });
+  }
+
+  void _handleLiveEvent(Map<String, dynamic> event) {
+    try {
+      final type = (event['type'] ?? event['action'])?.toString();
+      final action = event['action']?.toString();
+      final cafeId = event['cafeId']?.toString();
+
+      if (type == 'resync' || action == 'resync') {
+        unawaited(handleLiveReconnect());
+        return;
+      }
+
+      if (type == 'app_config_updated' ||
+          action == 'app_config_updated' ||
+          type == 'cms_updated' ||
+          action == 'cms_updated' ||
+          type == 'theme_updated' ||
+          action == 'theme_updated') {
+        _appConfigRefreshTimer?.cancel();
+        final jitterMs = 150 + _configJitterRandom.nextInt(3350);
+        _appConfigRefreshTimer = Timer(Duration(milliseconds: jitterMs), () {
+          unawaited(refreshAppConfig());
+        });
+        return;
+      }
+
+      if (const {
+        'offer_created',
+        'offer_toggled',
+        'offer_deleted',
+      }.contains(action ?? type)) {
+        unawaited(refreshPublicOffers());
+        return;
+      }
+
+      if (action == 'catalog_refresh' && cafeId != null) {
+        unawaited(loadCafeDetails(cafeId, refresh: true));
+      } else if (type == 'cafe_branding_updated' ||
+          action == 'branding_updated') {
+        if (cafeId != null) {
+          Map<String, dynamic>? branding;
+          final rawBranding = event['branding'];
+          if (rawBranding is Map) {
+            branding = Map<String, dynamic>.from(rawBranding);
+          }
+          final idx = _cafes.indexWhere((c) => c.id == cafeId);
+          if (idx >= 0) {
+            final c = _cafes[idx];
+            final nextBranding = branding ?? c.branding;
+            final rawGallery =
+                event['gallery'] ??
+                nextBranding['gallery'] ??
+                nextBranding['ambienceGallery'];
+            final nextGallery = rawGallery is List
+                ? rawGallery
+                      .map((g) => g.toString())
+                      .where((g) => g.isNotEmpty)
+                      .toList()
+                : c.gallery;
+            _cafes[idx] = c.copyWith(
+              name:
+                  event['name']?.toString() ??
+                  nextBranding['name']?.toString() ??
+                  c.name,
+              nameEn:
+                  event['nameEn']?.toString() ??
+                  nextBranding['nameEn']?.toString() ??
+                  c.nameEn,
+              image:
+                  event['image']?.toString() ??
+                  nextBranding['coverImage']?.toString() ??
+                  c.image,
+              logo:
+                  event['logo']?.toString() ??
+                  nextBranding['logoImage']?.toString() ??
+                  c.logo,
+              gallery: nextGallery,
+              branding: nextBranding,
+              statusNote: event['statusNote']?.toString() ?? c.statusNote,
+            );
+            notifyListeners();
+          }
+        }
+      } else if (type == 'cafe_status_updated' || action == 'status_updated') {
+        if (cafeId != null) {
+          final idx = _cafes.indexWhere((c) => c.id == cafeId);
+          if (idx >= 0) {
+            final c = _cafes[idx];
+            final statusMap = event['status'];
+            bool isOpen = c.isOpen;
+            String? note = c.statusNote;
+            if (statusMap is Map) {
+              if (statusMap['isOpen'] != null)
+                isOpen = statusMap['isOpen'] == true;
+              if (statusMap['note'] != null)
+                note = statusMap['note'].toString();
+            } else if (event['isOpen'] != null) {
+              isOpen = event['isOpen'] == true;
+              note = event['statusNote']?.toString() ?? c.statusNote;
+            }
+            _cafes[idx] = c.copyWith(isOpen: isOpen, statusNote: note);
+            notifyListeners();
+          }
+        }
+      } else if (type == 'product_stock_updated' || action == 'stock_toggled') {
+        final productId = event['productId']?.toString();
+        final stock = event['stock'] == true;
+        if (cafeId != null && productId != null) {
+          final idx = _cafes.indexWhere((c) => c.id == cafeId);
+          if (idx >= 0) {
+            final cafe = _cafes[idx];
+            final pIdx = cafe.menu.indexWhere((p) => p.id == productId);
+            if (pIdx >= 0) {
+              cafe.menu[pIdx] = cafe.menu[pIdx].copyWith(isAvailable: stock);
+              notifyListeners();
+            }
+          }
+        }
+      } else if ([
+            'product_created',
+            'product_updated',
+            'product_deleted',
+          ].contains(type) &&
+          cafeId != null) {
+        final idx = _cafes.indexWhere((cafe) => cafe.id == cafeId);
+        if (idx >= 0) {
+          final cafe = _cafes[idx];
+          final productId =
+              event['productId']?.toString() ??
+              (event['product'] is Map
+                  ? (event['product'] as Map)['id']?.toString()
+                  : null);
+          if (type == 'product_deleted') {
+            cafe.menu.removeWhere((product) => product.id == productId);
+          } else if (event['product'] is Map) {
+            final product = Product.fromJson(
+              Map<String, dynamic>.from(event['product'] as Map),
+            );
+            final productIndex = cafe.menu.indexWhere(
+              (item) => item.id == product.id,
+            );
+            if (productIndex >= 0)
+              cafe.menu[productIndex] = product;
+            else
+              cafe.menu.insert(0, product);
+          }
+          notifyListeners();
+        }
+      } else if (type == 'new_order' || action == 'new_order') {
+        final orderMap = event['order'];
+        if (orderMap is Map) {
+          final incoming = OrderModel.fromJson({
+            ...Map<String, dynamic>.from(orderMap),
+            'itemsText': orderMap['items'],
+            'items': orderMap['itemsDetails'] is List
+                ? orderMap['itemsDetails']
+                : const [],
+          });
+          final cIdx = _cafeOrders.indexWhere((o) => o.id == incoming.id);
+          if (cIdx >= 0) {
+            _cafeOrders[cIdx] = incoming;
+          } else {
+            _cafeOrders.insert(0, incoming);
+          }
+          notifyListeners();
+        }
+      } else if (type == 'order_status_updated' || action == 'order_updated') {
+        final orderMap = event['order'] is Map
+            ? Map<String, dynamic>.from(event['order'] as Map)
+            : const <String, dynamic>{};
+        final orderId =
+            event['orderId']?.toString() ?? orderMap['id']?.toString();
+        final eventCustomerId = event['customerId']?.toString();
+        if (isCustomer &&
+            eventCustomerId != null &&
+            eventCustomerId != _session?.id) {
+          return;
+        }
+        final mapped = OrderModel.statusFromLiveEvent(
+          state: (event['state'] ?? orderMap['state'])?.toString(),
+          status: (event['status'] ?? orderMap['status'])?.toString(),
+        );
+        if (orderId != null && mapped != null) {
+          final state = (event['state'] ?? orderMap['state'])?.toString();
+          final status = (event['status'] ?? orderMap['status'])?.toString();
+          if (isCustomer && state != null) {
+            unawaited(
+              PushNotificationService.showOrderStatusNotification(
+                orderId: orderId,
+                state: state,
+              ),
+            );
+          }
+          if (_activeOrder != null &&
+              (_activeOrder!.id == orderId ||
+                  '#${_activeOrder!.id}' == orderId ||
+                  _activeOrder!.id == '#$orderId')) {
+            _activeOrder = _activeOrder!.copyWith(
+              status: mapped,
+              backendState: state,
+              backendStatus: status,
+            );
+            if (_activeOrder!.isTerminal) _activeOrder = null;
+          }
+          for (var i = 0; i < _orderHistory.length; i++) {
+            final order = _orderHistory[i];
+            if (order.id == orderId ||
+                '#${order.id}' == orderId ||
+                order.id == '#$orderId') {
+              _orderHistory[i] = order.copyWith(
+                status: mapped,
+                backendState: state,
+                backendStatus: status,
+              );
+            }
+          }
+          final cIdx = _cafeOrders.indexWhere(
+            (o) =>
+                o.id == orderId || '#${o.id}' == orderId || o.id == '#$orderId',
+          );
+          if (cIdx >= 0) {
+            _cafeOrders[cIdx].status = mapped;
+          }
+          notifyListeners();
+        }
+      } else if (type == 'product_created' ||
+          type == 'product_updated' ||
+          type == 'product_deleted' ||
+          action == 'product_updated' ||
+          action == 'product_added' ||
+          action == 'product_deleted') {
+        if (cafeId != null) {
+          final pMap = event['product'];
+          final pId =
+              event['productId']?.toString() ??
+              (pMap is Map ? pMap['id']?.toString() : null);
+          final idx = _cafes.indexWhere((c) => c.id == cafeId);
+          if (idx >= 0 &&
+              (type == 'product_deleted' || action == 'product_deleted')) {
+            final menu = List<Product>.from(_cafes[idx].menu)
+              ..removeWhere(
+                (product) =>
+                    (pId != null && product.id == pId) || product.name == pId,
+              );
+            _cafes[idx] = _cafes[idx].copyWith(menu: menu);
+            notifyListeners();
+          } else if (idx >= 0 && pMap is Map) {
+            try {
+              final productObj = Product.fromJson(
+                Map<String, dynamic>.from(pMap),
+              );
+              final menu = List<Product>.from(_cafes[idx].menu);
+              final pIdx = menu.indexWhere(
+                (p) =>
+                    (pId != null && p.id == pId) ||
+                    p.id == productObj.id ||
+                    p.name == productObj.name,
+              );
+              if (pIdx >= 0) {
+                menu[pIdx] = productObj;
+              } else {
+                menu.insert(0, productObj);
+              }
+              _cafes[idx] = _cafes[idx].copyWith(menu: menu);
+              notifyListeners();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<String> _syncWithBackend({bool includeOrderSync = true}) {
+    final activeSync = _syncInFlight;
+    if (activeSync != null) return activeSync;
+
+    final sync = _performSyncWithBackend(includeOrderSync: includeOrderSync);
+    _syncInFlight = sync;
+    return sync.whenComplete(() {
+      if (identical(_syncInFlight, sync)) _syncInFlight = null;
+    });
+  }
+
+  Future<String> _performSyncWithBackend({bool includeOrderSync = true}) async {
+    try {
+      final remoteCafes = await _backendService.fetchCafes();
+      if (remoteCafes != null) {
+        final previousCafes = {for (final cafe in _cafes) cafe.id: cafe};
+        final synchronizedCafes = <Cafe>[];
+        for (final remoteCafe in remoteCafes) {
+          final previousCafe = previousCafes[remoteCafe.id];
+          if (previousCafe != null) {
+            if (_loadedCafeDetails.contains(remoteCafe.id) &&
+                previousCafe.menu.isNotEmpty) {
+              // Keep previously fetched full menu while refreshing header/status/offer metadata
+              synchronizedCafes.add(
+                remoteCafe.copyWith(menu: previousCafe.menu),
+              );
+            } else if (remoteCafe.menu.isEmpty &&
+                previousCafe.menu.isNotEmpty) {
+              // Server returned no menu -> fetch individual cafe details to get real menu
+              unawaited(loadCafeDetails(remoteCafe.id, refresh: true));
+              synchronizedCafes.add(
+                remoteCafe.copyWith(menu: previousCafe.menu),
+              );
+            } else {
+              synchronizedCafes.add(remoteCafe);
+            }
+          } else {
+            synchronizedCafes.add(remoteCafe);
+          }
+        }
+        _cafes
+          ..clear()
+          ..addAll(synchronizedCafes);
+        _cafeDirectoryLoaded = true;
+        _cafeDirectoryError = null;
+        notifyListeners();
+
+        if (includeOrderSync) {
+          await syncCustomerActiveOrder();
+        }
+        final firstCafe = synchronizedCafes.isEmpty
+            ? null
+            : synchronizedCafes.first;
+        final menuSummary = firstCafe == null
+            ? ''
+            : ' (${firstCafe.name}: ${firstCafe.menu.length} أصناف)';
+        return 'SUCCESS: تم مزامنة ${remoteCafes.length} كافيه$menuSummary';
+      } else {
+        _cafeDirectoryError = _backendService.lastError ?? 'السيرفر لم يستجب';
+        notifyListeners();
+        if (includeOrderSync) {
+          await syncCustomerActiveOrder();
+        }
+        return 'FAILED: ${_backendService.lastError ?? "السيرفر لم يستجب"}';
+      }
+    } catch (e) {
+      _cafeDirectoryError = e.toString();
+      notifyListeners();
+      if (includeOrderSync) {
+        await syncCustomerActiveOrder().catchError((_) {});
+      }
+      return 'ERROR: $e';
+    }
+  }
+
+  String _legacyOrderCacheKey(String phone) => 'cupback:customer:orders:$phone';
+
+  String? get _orderStorageIdentity {
+    final id = (_session?.id ?? '').trim();
+    if (id.isNotEmpty) return id;
+    final phone = (_session?.phone ?? '').trim();
+    return phone.isNotEmpty ? phone : null;
+  }
+
+  Future<void> _clearLegacyPrefsOrderCache(String? phone) async {
+    if (phone == null || phone.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_legacyOrderCacheKey(phone));
+    } catch (_) {}
+  }
+
+  Future<void> _restoreCachedOrders() async {
+    final phone = _session?.phone;
+    final identity = _orderStorageIdentity;
+    if (identity == null) return;
+    var raw = await _backendService.readSecureCustomerOrdersJson(identity);
+    if ((raw == null || raw.isEmpty) && phone != null && phone.isNotEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final legacyRaw = prefs.getString(_legacyOrderCacheKey(phone));
+        if (legacyRaw != null && legacyRaw.isNotEmpty) {
+          raw = legacyRaw;
+          await _backendService.writeSecureCustomerOrdersJson(
+            identity,
+            legacyRaw,
+          );
+          await prefs.remove(_legacyOrderCacheKey(phone));
+        }
+      } catch (_) {}
+    }
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final data = jsonDecode(raw);
+      if (data is! Map) return;
+      final loyaltySummary = data['loyaltySummary'];
+      if (loyaltySummary is Map) {
+        _loyaltyOrderCounts
+          ..clear()
+          ..addAll({
+            for (final entry in loyaltySummary.entries)
+              entry.key.toString():
+                  (entry.value as num?)?.toInt() ??
+                  int.tryParse('${entry.value}') ??
+                  0,
+          });
+        _hasLoadedLoyaltySummary = true;
+      }
+      final rows = data['history'];
+      if (rows is List) {
+        for (final item in rows.take(2)) {
+          if (item is! Map) continue;
+          final row = Map<String, dynamic>.from(item);
+          final status = OrderModel.statusFromLiveEvent(
+            state: row['state']?.toString(),
+            status: row['status']?.toString(),
+          );
+          if (status == null) continue;
+          final createdAt = DateTime.tryParse(
+            row['createdAt']?.toString() ?? '',
+          );
+          final amount = (row['amount'] as num?)?.toDouble() ?? 0;
+          final order = OrderModel(
+            id: row['id']?.toString() ?? '',
+            cafeId: row['cafeId']?.toString() ?? '',
+            cafeName: row['cafeName']?.toString() ?? '',
+            customerPhone: phone ?? '',
+            items: const <CartItem>[],
+            subtotal: amount,
+            total: amount,
+            orderType: row['orderType']?.toString() ?? '',
+            status: status,
+            createdAt: createdAt ?? DateTime.now(),
+            hasBeenRated: row['hasBeenRated'] == true,
+          );
+          final existing = _orderHistory.indexWhere((o) => o.id == order.id);
+          if (existing >= 0) {
+            _orderHistory[existing] = order;
+          } else {
+            _orderHistory.insert(0, order);
+          }
+        }
+        _orderHistory.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        await _cacheCustomerOrders();
+        notifyListeners();
+      }
+    } catch (_) {
+      await _backendService.deleteSecureCustomerOrdersJson(identity);
+      await _clearLegacyPrefsOrderCache(phone);
+    }
+  }
+
+  Future<void> _cacheCustomerOrders() async {
+    final identity = _orderStorageIdentity;
+    if (identity == null) return;
+    final payload = buildOrderCachePayload(
+      history: _orderHistory,
+      cachedAt: DateTime.now(),
+      loyaltySummary: _hasLoadedLoyaltySummary ? _loyaltyOrderCounts : null,
+    );
+    await _backendService.writeSecureCustomerOrdersJson(
+      identity,
+      jsonEncode(payload),
+    );
+    await _clearLegacyPrefsOrderCache(_session?.phone);
+  }
+
+  Future<OrderModel?> _loadCustomerOrder(String orderId) async {
+    if (!isCustomer) return null;
+    final order = await _backendService.fetchCustomerOrder(orderId);
+    if (_backendService.customerSessionRejected) {
+      unawaited(_expireCustomerSession());
+      return null;
+    }
+    return order;
+  }
+
+  void _applyCustomerOrderUpdate(OrderModel order) {
+    if (!isCustomer) return;
+    final normalizedId = _normalizeOrderId(order.id);
+    final activeId = _activeOrder == null
+        ? null
+        : _normalizeOrderId(_activeOrder!.id);
+    final historyIndex = _orderHistory.indexWhere(
+      (item) => _normalizeOrderId(item.id) == normalizedId,
+    );
+    final previousOrder = historyIndex >= 0
+        ? _orderHistory[historyIndex]
+        : null;
+    if (!_hasLoadedLoyaltySummary && !order.isCancelled && !order.isRejected) {
+      _loyaltyOrderCounts.putIfAbsent(order.cafeId, () => 0);
+    } else if (_hasLoadedLoyaltySummary) {
+      final previousEarnedCup =
+          previousOrder?.status == OrderStatus.completed &&
+          !previousOrder!.isCancelled &&
+          !previousOrder.isRejected;
+      final updatedEarnedCup =
+          order.status == OrderStatus.completed &&
+          !order.isCancelled &&
+          !order.isRejected;
+      final adjustment =
+          (updatedEarnedCup ? 1 : 0) - (previousEarnedCup ? 1 : 0);
+      if (adjustment != 0) {
+        _loyaltyOrderCounts[order.cafeId] =
+            (_loyaltyOrderCounts[order.cafeId] ?? 0) + adjustment;
+      }
+      if (!order.isCancelled && !order.isRejected) {
+        _loyaltyOrderCounts.putIfAbsent(order.cafeId, () => 0);
+      }
+    }
+    if (historyIndex >= 0) {
+      _orderHistory[historyIndex] = order;
+    } else {
+      _orderHistory.insert(0, order);
+    }
+    _orderHistory.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    if (order.isTerminal) {
+      if (activeId == normalizedId) _activeOrder = null;
+    } else if (_activeOrder == null || activeId == normalizedId) {
+      _activeOrder = order;
+    }
+    unawaited(_cacheCustomerOrders());
+    if (order.isTerminal || order.status == OrderStatus.completed) {
+      unawaited(refreshCustomerLoyalty());
+    }
+    notifyListeners();
+  }
+
+  void _handleForegroundOrderSignal(String orderId) {
+    if (!isCustomer) return;
+    unawaited(_notificationHandler.handleForegroundSignal(orderId));
+  }
+
+  void _handleOrderNotificationOpen(String orderId) {
+    if (!isCustomer) return;
+    unawaited(_notificationHandler.handleNotificationTap(orderId));
+  }
+
+  void _queueNotificationOrder(OrderModel order) {
+    if (!isCustomer) return;
+    _pendingNotificationOrder = order;
+    _notificationOrderController.add(order);
+  }
+
+  void _queueMarketingNotificationOpen(Map<String, String> payload) {
+    _pendingMarketingNotificationOpen = payload;
+    _marketingNotificationController.add(payload);
+  }
+
+  Future<void> _expireCustomerSession() async {
+    if (!isCustomer) return;
+    _customerOrderUpdates.clear();
+    _session = null;
+    _favoriteCafeIds.clear();
+    _activeOrder = null;
+    _orderHistory.clear();
+    _loyaltyOrderCounts.clear();
+    _hasLoadedLoyaltySummary = false;
+    _customerLoyaltyCards = [];
+    _loyaltyCardByCafeId.clear();
+    _hasLoadedCustomerLoyaltyCards = false;
+    _pendingNotificationOrder = null;
+    _pendingMarketingNotificationOpen = null;
+    await _backendService.clearCustomerSession();
+    notifyListeners();
+  }
+
+  Future<void> startOrderTracking(String orderId) {
+    if (!isCustomer) return Future.value(null);
+    return _customerOrderUpdates.startTracking(orderId);
+  }
+
+  void stopOrderTracking(String orderId) {
+    _customerOrderUpdates.stopTracking(orderId);
+  }
+
+  OrderModel? customerOrderById(String orderId) {
+    final normalizedId = _normalizeOrderId(orderId);
+    if (_activeOrder != null &&
+        _normalizeOrderId(_activeOrder!.id) == normalizedId) {
+      return _activeOrder;
+    }
+    for (final order in _orderHistory) {
+      if (_normalizeOrderId(order.id) == normalizedId) return order;
+    }
+    return null;
+  }
+
+  OrderModel? takePendingNotificationOrder() {
+    final order = _pendingNotificationOrder;
+    _pendingNotificationOrder = null;
+    _pendingMarketingNotificationOpen = null;
+    return order;
+  }
+
+  Stream<OrderModel> get notificationOrderRequests =>
+      _notificationOrderController.stream;
+
+  String _normalizeOrderId(String orderId) =>
+      orderId.trim().replaceFirst(RegExp(r'^#'), '');
+
+  Future<void> syncCustomerActiveOrder({bool refreshHistory = false}) async {
+    final phone = _session?.phone;
+    if (phone == null || phone.isEmpty) {
+      _customerOrderUpdates.clear();
+      _activeOrder = null;
+      notifyListeners();
+      return;
+    }
+    final customerId = _session?.id;
+    final identity = _orderStorageIdentity;
+    final cachedRaw = identity != null
+        ? await _backendService.readSecureCustomerOrdersJson(identity)
+        : null;
+    final active = await _backendService.fetchActiveOrder();
+    if (_backendService.customerSessionRejected) {
+      await _expireCustomerSession();
+      return;
+    }
+    if (_session?.id != customerId) return;
+    final activeFetchSucceeded =
+        active != null || _backendService.lastActiveOrderFetchSucceeded;
+    final shouldRefreshHistory = refreshHistory || cachedRaw == null;
+    final historyRows = shouldRefreshHistory
+        ? await _backendService.fetchOrderHistory()
+        : const <Map<String, dynamic>>[];
+    final historyFetchSucceeded =
+        shouldRefreshHistory &&
+        (_backendService.lastOrderHistoryFetchSucceeded ||
+            historyRows.isNotEmpty);
+    final loyaltySummary = _backendService.lastCustomerLoyaltySummary;
+    if (shouldRefreshHistory && loyaltySummary != null) {
+      _loyaltyOrderCounts
+        ..clear()
+        ..addAll(loyaltySummary);
+      _hasLoadedLoyaltySummary = true;
+    }
+    if (shouldRefreshHistory) {
+      unawaited(refreshCustomerLoyalty());
+    }
+    if (_backendService.customerSessionRejected) {
+      await _expireCustomerSession();
+      return;
+    }
+    if (!activeFetchSucceeded && !historyFetchSucceeded) return;
+    if (active != null) {
+      _activeOrder = active;
+      final existingIdx = _orderHistory.indexWhere(
+        (o) => _normalizeOrderId(o.id) == _normalizeOrderId(active.id),
+      );
+      if (existingIdx >= 0) {
+        _orderHistory[existingIdx] = active;
+      } else {
+        _orderHistory.insert(0, active);
+      }
+    } else if (activeFetchSucceeded) {
+      _activeOrder = null;
+    }
+    for (final row in historyRows) {
+      final createdAt = DateTime.tryParse(row['createdAt']?.toString() ?? '');
+      final amount =
+          (row['amount'] as num?)?.toDouble() ??
+          double.tryParse('${row['amount'] ?? 0}') ??
+          0;
+      final status = OrderModel.statusFromLiveEvent(
+        state: row['state']?.toString(),
+        status: row['status']?.toString(),
+      );
+      final existingIdx = _orderHistory.indexWhere(
+        (o) =>
+            _normalizeOrderId(o.id) ==
+            _normalizeOrderId(row['id']?.toString() ?? ''),
+      );
+      if (status == null) {
+        if (existingIdx >= 0) {
+          _orderHistory[existingIdx] = _orderHistory[existingIdx].copyWith(
+            backendState: row['state']?.toString(),
+            backendStatus: row['status']?.toString(),
+          );
+        }
+        continue;
+      }
+      final historyOrder = OrderModel(
+        id: row['id']?.toString() ?? '',
+        cafeId: row['cafeId']?.toString() ?? '',
+        cafeName: row['cafeName']?.toString() ?? '',
+        customerPhone: phone,
+        items: const <CartItem>[],
+        subtotal: amount,
+        total: amount,
+        orderType: row['orderType']?.toString() ?? '',
+        status: status,
+        createdAt: createdAt ?? DateTime.now(),
+        backendState: row['state']?.toString(),
+        backendStatus: row['status']?.toString(),
+      );
+      if (existingIdx >= 0) {
+        _orderHistory[existingIdx] = historyOrder;
+      } else {
+        _orderHistory.add(historyOrder);
+      }
+    }
+    _orderHistory.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    await _cacheCustomerOrders();
+    _syncSsePolicy();
+    notifyListeners();
   }
 
   // ---------------------------------------------------------------------------
   // Getters
   // ---------------------------------------------------------------------------
   Locale get locale => _locale;
+  String? get customerAuthRestoreError => _customerAuthRestoreError;
   UserSession? get session => _session;
+  bool get isGuest => _isGuest;
+  List<Map<String, dynamic>> get publicAreas => List.unmodifiable(_publicAreas);
+  String get selectedCity => _selectedCity;
   List<Cafe> get cafes => _cafes;
+  bool get cafeDirectoryLoaded => _cafeDirectoryLoaded;
+  String? get cafeDirectoryError => _cafeDirectoryError;
+  List<Cafe> get loyaltyCafes => _cafes
+      .where((cafe) {
+        if (_hasLoadedLoyaltySummary)
+          return _loyaltyOrderCounts.containsKey(cafe.id);
+        return _orderHistory.any(
+          (order) =>
+              order.cafeId == cafe.id &&
+              !order.isCancelled &&
+              !order.isRejected,
+        );
+      })
+      .toList(growable: false);
   Set<String> get favoriteCafeIds => _favoriteCafeIds;
   List<CartItem> get cart => _cart;
   String? get cartCafeId => _cartCafeId;
   String? get cartCafeName => _cartCafeName;
-  OrderModel? get activeOrder => (_activeOrder != null && _activeOrder!.status != OrderStatus.completed) ? _activeOrder : null;
+  OrderModel? get activeOrder =>
+      (_activeOrder != null && !_activeOrder!.isTerminal) ? _activeOrder : null;
   OrderModel? get rawActiveOrder => _activeOrder;
   List<OrderModel> get orderHistory => _orderHistory;
 
   void clearActiveOrder() {
+    _customerOrderUpdates.stopTracking();
     _activeOrder = null;
+    _syncSsePolicy();
     notifyListeners();
+  }
+
+  Future<bool> confirmOrderReceived(String orderId) async {
+    if (_session == null) return false;
+    final confirmed = await _backendService.confirmOrderReceived(orderId);
+    if (!confirmed) return false;
+    _customerOrderUpdates.stopTracking(orderId);
+    if (_activeOrder?.id == orderId ||
+        '#${_activeOrder?.id}' == orderId ||
+        _activeOrder?.id == '#$orderId') {
+      _activeOrder!.status = OrderStatus.completed;
+      _activeOrder = null;
+    }
+    final historyIndex = _orderHistory.indexWhere(
+      (order) =>
+          order.id == orderId ||
+          '#${order.id}' == orderId ||
+          order.id == '#$orderId',
+    );
+    if (historyIndex >= 0) {
+      _orderHistory[historyIndex].status = OrderStatus.completed;
+    }
+    notifyListeners();
+    await syncCustomerActiveOrder(refreshHistory: true);
+    return true;
   }
 
   bool get isLoggedIn => _session != null;
   bool get isCustomer => _session?.role == UserRole.customer;
   bool get isBusiness => _session?.role == UserRole.businessOwner;
   bool get isBusinessPending => isBusiness && !(_session?.isActivated ?? false);
-  bool get isBusinessActivated => isBusiness && (_session?.isActivated ?? false);
+  bool get isBusinessActivated =>
+      isBusiness && (_session?.isActivated ?? false);
 
   AppStrings get strings => AppStrings(_locale.languageCode);
 
   int get cartTotalItems => _cart.fold(0, (sum, item) => sum + item.quantity);
-  double get cartSubtotal => _cart.fold(0.0, (sum, item) => sum + item.totalPrice);
+  double get cartSubtotal =>
+      _cart.fold(0.0, (sum, item) => sum + item.totalPrice);
 
   static String normalizePhone(String phone) {
     return phone.replaceAll(RegExp(r'\D'), '');
@@ -746,33 +1397,209 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   bool isFavorite(String cafeId) => _favoriteCafeIds.contains(cafeId);
 
-  void toggleFavorite(String cafeId) {
-    if (_favoriteCafeIds.contains(cafeId)) {
-      _favoriteCafeIds.remove(cafeId);
-    } else {
+  bool toggleFavorite(String cafeId) {
+    if (_session == null || !isCustomer) return false;
+    final favorite = !_favoriteCafeIds.contains(cafeId);
+    if (favorite) {
       _favoriteCafeIds.add(cafeId);
+    } else {
+      _favoriteCafeIds.remove(cafeId);
     }
+    _favoriteRequestSeq[cafeId] = (_favoriteRequestSeq[cafeId] ?? 0) + 1;
+    _favoriteDirtyCafes.add(cafeId);
     notifyListeners();
+    if (!_favoriteInFlightCafes.contains(cafeId)) {
+      unawaited(_flushFavoriteCafe(cafeId));
+    }
+    return true;
+  }
+
+  Future<void> _flushFavoriteCafe(String cafeId) async {
+    _favoriteInFlightCafes.add(cafeId);
+    try {
+      while (_favoriteDirtyCafes.remove(cafeId)) {
+        if (_session == null || !isCustomer) break;
+        final desired = _favoriteCafeIds.contains(cafeId);
+        final seqAtDispatch = _favoriteRequestSeq[cafeId] ?? 0;
+        var saved = false;
+        try {
+          saved = await _backendService.setFavoriteCafe(cafeId, desired);
+        } catch (_) {
+          saved = false;
+        }
+        // Revert only if no newer tap queued a fresher desired state for this cafe.
+        if (!saved && (_favoriteRequestSeq[cafeId] ?? 0) == seqAtDispatch) {
+          if (desired) {
+            _favoriteCafeIds.remove(cafeId);
+          } else {
+            _favoriteCafeIds.add(cafeId);
+          }
+          notifyListeners();
+        }
+      }
+    } finally {
+      _favoriteInFlightCafes.remove(cafeId);
+      if (_favoriteDirtyCafes.contains(cafeId)) {
+        unawaited(_flushFavoriteCafe(cafeId));
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Cafe-Specific Loyalty Tracker (How many orders placed & remaining for offer)
+  // Cafe-Specific Loyalty Tracker (Single source of truth synced with Backend)
   // ---------------------------------------------------------------------------
+  RewardsScreenConfig get rewardsScreenConfig =>
+      _appConfig?.rewardsScreen ?? const RewardsScreenConfig();
+  CafesScreenConfig get cafesScreenConfig =>
+      _appConfig?.cafesScreen ?? const CafesScreenConfig();
+  List<CustomerLoyaltyCard> get customerLoyaltyCards =>
+      List.unmodifiable(_customerLoyaltyCards);
+  bool get hasLoadedCustomerLoyaltyCards => _hasLoadedCustomerLoyaltyCards;
+  bool get isLoadingLoyaltyCards => _isLoadingLoyaltyCards;
+
+  Future<void> refreshCustomerLoyalty({bool notify = true}) async {
+    if (_session == null || !isCustomer) return;
+    if (_isLoadingLoyaltyCards) return;
+    _isLoadingLoyaltyCards = true;
+    try {
+      final data = await _backendService.fetchCustomerLoyalty(
+        includeAllPartners: rewardsScreenConfig.showAllPartnerCafes,
+      );
+      if (data == null) return;
+      final rawCards = data['cards'];
+      if (rawCards is List) {
+        final parsed = rawCards
+            .whereType<Map>()
+            .map(
+              (m) => CustomerLoyaltyCard.fromJson(Map<String, dynamic>.from(m)),
+            )
+            .toList(growable: false);
+        _customerLoyaltyCards = parsed;
+        _loyaltyCardByCafeId
+          ..clear()
+          ..addEntries(parsed.map((c) => MapEntry(c.cafeId, c)));
+        _loyaltyOrderCounts
+          ..clear()
+          ..addEntries(parsed.map((c) => MapEntry(c.cafeId, c.currentStamps)));
+        _hasLoadedLoyaltySummary = true;
+        _hasLoadedCustomerLoyaltyCards = true;
+        unawaited(_cacheCustomerOrders());
+      }
+    } finally {
+      _isLoadingLoyaltyCards = false;
+      if (notify) notifyListeners();
+    }
+  }
+
+  CustomerLoyaltyCard _buildLocalLoyaltyCard(Cafe cafe) {
+    final program =
+        cafe.primaryLoyalty ??
+        LoyaltyProgramInfo(
+          id: 'loy_default_${cafe.id}',
+          title: cafe.activeOffer.isNotEmpty
+              ? cafe.activeOffer
+              : 'مشروبك القادم مجاناً',
+          titleEn: 'Next Drink Free',
+          description: cafe.activeOfferDetails,
+          requiredOrders: cafe.requiredOrdersForReward > 0
+              ? cafe.requiredOrdersForReward
+              : 6,
+        );
+    final req = program.requiredOrders.clamp(2, 30);
+    final count = getOrdersCountForCafe(cafe.id);
+    final unlocked = count >= req;
+    final progress = unlocked ? req : count;
+    final remaining = unlocked ? 0 : (req - count);
+    return CustomerLoyaltyCard(
+      cafeId: cafe.id,
+      cafeName: cafe.name,
+      cafeNameEn: cafe.nameEn,
+      location: cafe.location,
+      program: program,
+      currentStamps: count,
+      requiredOrders: req,
+      progressCups: progress,
+      remainingCups: remaining,
+      isRewardUnlocked: unlocked,
+      ordersCount: _orderHistory.where((o) => o.cafeId == cafe.id).length,
+    );
+  }
+
+  CustomerLoyaltyCard? getLoyaltyCardForCafe(String cafeId) {
+    final serverCard = _loyaltyCardByCafeId[cafeId];
+    if (serverCard != null) return serverCard;
+    final idx = _cafes.indexWhere((c) => c.id == cafeId);
+    if (idx < 0) return null;
+    return _buildLocalLoyaltyCard(_cafes[idx]);
+  }
+
+  List<CustomerLoyaltyCard> getLoyaltyCardsForRewardsScreen({
+    bool includeAllPartners = false,
+  }) {
+    final cards = <CustomerLoyaltyCard>[];
+    final seen = <String>{};
+    for (final serverCard in _customerLoyaltyCards) {
+      if (!includeAllPartners &&
+          serverCard.currentStamps <= 0 &&
+          serverCard.ordersCount <= 0) {
+        continue;
+      }
+      cards.add(serverCard);
+      seen.add(serverCard.cafeId);
+    }
+    for (final cafe in _cafes) {
+      if (seen.contains(cafe.id)) continue;
+      final localCard = _buildLocalLoyaltyCard(cafe);
+      if (!includeAllPartners &&
+          localCard.currentStamps <= 0 &&
+          localCard.ordersCount <= 0) {
+        continue;
+      }
+      cards.add(localCard);
+      seen.add(cafe.id);
+    }
+    return cards;
+  }
+
+  int getTotalLoyaltyStamps(List<CustomerLoyaltyCard> cards) {
+    return cards.fold<int>(0, (sum, c) => sum + c.currentStamps);
+  }
+
   int getOrdersCountForCafe(String cafeId) {
-    return _cafeOrderCounts[cafeId] ?? 0;
+    final card = _loyaltyCardByCafeId[cafeId];
+    if (card != null) return card.currentStamps;
+    if (_hasLoadedLoyaltySummary) return _loyaltyOrderCounts[cafeId] ?? 0;
+    return _orderHistory
+        .where(
+          (order) =>
+              order.cafeId == cafeId &&
+              order.status == OrderStatus.completed &&
+              !order.isCancelled &&
+              !order.isRejected,
+        )
+        .length;
   }
 
   int getRemainingOrdersForReward(String cafeId) {
-    final cafe = _cafes.firstWhere((c) => c.id == cafeId, orElse: () => _cafes.first);
+    final card = _loyaltyCardByCafeId[cafeId];
+    if (card != null) return card.remainingCups;
+    final cafeIndex = _cafes.indexWhere((c) => c.id == cafeId);
+    if (cafeIndex < 0) return 0;
+    final cafe = _cafes[cafeIndex];
     final count = getOrdersCountForCafe(cafeId);
-    final required = cafe.requiredOrdersForReward;
-    final remaining = required - (count % required);
-    return remaining == 0 ? required : remaining;
+    final required =
+        (cafe.primaryLoyalty?.requiredOrders ?? cafe.requiredOrdersForReward)
+            .clamp(2, 30);
+    if (count >= required) return 0;
+    return required - count;
   }
 
   // ---------------------------------------------------------------------------
   // Shopping Cart Logic
   // ---------------------------------------------------------------------------
+  bool wouldReplaceCartCafe(String cafeId) =>
+      _cart.isNotEmpty && _cartCafeId != null && _cartCafeId != cafeId;
+
   void addToCart(
     Product product,
     String cafeName, {
@@ -783,7 +1610,9 @@ class AppState extends ChangeNotifier {
     double? unitPrice,
     String? notes,
   }) {
-    // If cart has items from another cafe, prompt or reset to the new cafe
+    _pendingOrderIdempotencyKey = null;
+    _pendingOrderSignature = null;
+    // If cart has items from another cafe, reset to the new cafe
     if (_cartCafeId != null && _cartCafeId != product.cafeId) {
       _cart.clear();
     }
@@ -791,26 +1620,34 @@ class AppState extends ChangeNotifier {
     _cartCafeId = product.cafeId;
     _cartCafeName = cafeName;
 
+    final safeQuantity = quantity.clamp(1, 20);
+    final normalizedNotes = notes?.trim() ?? '';
     final effectiveUnitPrice = unitPrice ?? product.price;
 
-    final existingIndex = _cart.indexWhere((item) =>
-        item.product.id == product.id &&
-        item.selectedSize == selectedSize &&
-        item.selectedSweetness == selectedSweetness &&
-        _listEquals(item.selectedAddOns, selectedAddOns));
+    final existingIndex = _cart.indexWhere(
+      (item) =>
+          item.product.id == product.id &&
+          item.selectedSize == selectedSize &&
+          item.selectedSweetness == selectedSweetness &&
+          (item.notes?.trim() ?? '') == normalizedNotes &&
+          _listEquals(item.selectedAddOns, selectedAddOns),
+    );
 
     if (existingIndex >= 0) {
-      _cart[existingIndex].quantity += quantity;
+      _cart[existingIndex].quantity =
+          (_cart[existingIndex].quantity + safeQuantity).clamp(1, 20);
     } else {
-      _cart.add(CartItem(
-        product: product,
-        quantity: quantity,
-        selectedSize: selectedSize,
-        selectedAddOns: List.from(selectedAddOns),
-        selectedSweetness: selectedSweetness,
-        unitPrice: effectiveUnitPrice,
-        notes: notes,
-      ));
+      _cart.add(
+        CartItem(
+          product: product,
+          quantity: safeQuantity,
+          selectedSize: selectedSize,
+          selectedAddOns: List.from(selectedAddOns),
+          selectedSweetness: selectedSweetness,
+          unitPrice: effectiveUnitPrice,
+          notes: normalizedNotes.isNotEmpty ? normalizedNotes : null,
+        ),
+      );
     }
     notifyListeners();
   }
@@ -823,9 +1660,13 @@ class AppState extends ChangeNotifier {
     return true;
   }
 
-  void updateCartQuantity(String productId, int delta) {
-    final index = _cart.indexWhere((item) => item.product.id == productId);
+  void updateCartQuantity(String productId, int delta, {String? lineKey}) {
+    final index = lineKey != null
+        ? _cart.indexWhere((item) => item.lineKey == lineKey)
+        : _cart.indexWhere((item) => item.product.id == productId);
     if (index >= 0) {
+      _pendingOrderIdempotencyKey = null;
+      _pendingOrderSignature = null;
       final newQty = _cart[index].quantity + delta;
       if (newQty <= 0) {
         _cart.removeAt(index);
@@ -834,14 +1675,20 @@ class AppState extends ChangeNotifier {
           _cartCafeName = null;
         }
       } else {
-        _cart[index].quantity = newQty;
+        _cart[index].quantity = newQty.clamp(1, 20);
       }
       notifyListeners();
     }
   }
 
-  void removeFromCart(String productId) {
-    _cart.removeWhere((item) => item.product.id == productId);
+  void removeFromCart(String productId, {String? lineKey}) {
+    _pendingOrderIdempotencyKey = null;
+    _pendingOrderSignature = null;
+    if (lineKey != null) {
+      _cart.removeWhere((item) => item.lineKey == lineKey);
+    } else {
+      _cart.removeWhere((item) => item.product.id == productId);
+    }
     if (_cart.isEmpty) {
       _cartCafeId = null;
       _cartCafeName = null;
@@ -851,6 +1698,8 @@ class AppState extends ChangeNotifier {
 
   void clearCart() {
     _cart.clear();
+    _pendingOrderIdempotencyKey = null;
+    _pendingOrderSignature = null;
     _cartCafeId = null;
     _cartCafeName = null;
     notifyListeners();
@@ -859,70 +1708,280 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // Order Placement & Tracking (Cash on Delivery/Pickup)
   // ---------------------------------------------------------------------------
-  OrderModel placeOrder({
-    required String orderType,
-    String? notes,
-  }) {
-    assert(_cart.isNotEmpty, 'Cart cannot be empty when placing an order');
+  final Map<
+    String,
+    ({DateTime loadedAt, Map<String, dynamic>? personalDiscount})
+  >
+  _checkoutContextCache = {};
 
-    final orderId = '${1000 + DateTime.now().millisecond + _orderHistory.length}';
-    final currentCafeId = _cartCafeId!;
-    final currentCafeName = _cartCafeName!;
-    final total = cartSubtotal;
-
-    final order = OrderModel(
-      id: orderId,
-      cafeId: currentCafeId,
-      cafeName: currentCafeName,
-      customerName: _session?.name.isNotEmpty == true ? _session!.name : 'عميل جديد',
-      customerPhone: _session?.phone.isNotEmpty == true ? _session!.phone : '01012345678',
-      customerNotes: notes,
-      items: List.from(_cart),
-      subtotal: total,
-      discount: 0.0,
-      total: total,
-      orderType: orderType,
-      paymentMethod: 'كاش عند الاستلام (Cash on Pickup)',
-      status: OrderStatus.received,
-      createdAt: DateTime.now(),
-      estimatedMinutesRemaining: 15,
-    );
-
-    _activeOrder = order;
-    _orderHistory.insert(0, order);
-    _cafeOrders.insert(0, order);
-
-    // Increase loyalty orders count for this specific cafe!
-    final previousCount = _cafeOrderCounts[currentCafeId] ?? 0;
-    _cafeOrderCounts[currentCafeId] = previousCount + 1;
-
-    // Clear cart after checkout
-    _cart.clear();
-    _cartCafeId = null;
-    _cartCafeName = null;
-
-    notifyListeners();
-    return order;
+  Future<Map<String, dynamic>?> fetchPersonalDiscountForCafe(String cafeId) {
+    return _backendService.fetchCustomerPersonalDiscount(cafeId);
   }
 
-  void advanceActiveOrderStatus() {
-    if (_activeOrder != null) {
-      switch (_activeOrder!.status) {
-        case OrderStatus.received:
-          _activeOrder!.status = OrderStatus.preparing;
-          _activeOrder!.estimatedMinutesRemaining = 10;
-          break;
-        case OrderStatus.preparing:
-          _activeOrder!.status = OrderStatus.ready;
-          _activeOrder!.estimatedMinutesRemaining = 2;
-          break;
-        case OrderStatus.ready:
-          _activeOrder!.status = OrderStatus.completed;
-          _activeOrder!.estimatedMinutesRemaining = 0;
-          break;
-        case OrderStatus.completed:
-          break;
+  /// Fetches offers, loyalty card, personal discount, and orderSettings in ONE call
+  /// with a 20s in-memory TTL so reopening CartScreen avoids redundant requests.
+  Future<Map<String, dynamic>?> loadCheckoutContext(
+    String cafeId, {
+    bool force = false,
+  }) async {
+    final cached = _checkoutContextCache[cafeId];
+    if (!force &&
+        cached != null &&
+        DateTime.now().difference(cached.loadedAt) <
+            const Duration(seconds: 20)) {
+      return cached.personalDiscount;
+    }
+    final data = await _backendService.fetchCheckoutContext(cafeId);
+    if (data == null) {
+      return cached?.personalDiscount;
+    }
+
+    if (data['publicOffers'] is List) {
+      final parsedOffers = (data['publicOffers'] as List)
+          .whereType<Map>()
+          .map((row) => CafeOffer.fromJson(Map<String, dynamic>.from(row)))
+          .toList(growable: false);
+      _offers.removeWhere((o) => o.cafeId == cafeId);
+      _offers.addAll(parsedOffers);
+    }
+
+    if (data['loyaltyCard'] is Map) {
+      final card = CustomerLoyaltyCard.fromJson(
+        Map<String, dynamic>.from(data['loyaltyCard'] as Map),
+      );
+      _loyaltyCardByCafeId[cafeId] = card;
+      _loyaltyOrderCounts[cafeId] = card.currentStamps;
+      final existingIdx = _customerLoyaltyCards.indexWhere(
+        (c) => c.cafeId == cafeId,
+      );
+      if (existingIdx >= 0) {
+        _customerLoyaltyCards[existingIdx] = card;
+      } else {
+        _customerLoyaltyCards.add(card);
       }
+      _hasLoadedCustomerLoyaltyCards = true;
+    }
+
+    final cafeIdx = _cafes.indexWhere((c) => c.id == cafeId);
+    if (cafeIdx >= 0) {
+      final rawSettings = data['orderSettings'] is Map
+          ? data['orderSettings'] as Map
+          : null;
+      _cafes[cafeIdx] = _cafes[cafeIdx].copyWith(
+        isOpen: data['isOpen'] is bool
+            ? data['isOpen'] as bool
+            : _cafes[cafeIdx].isOpen,
+        minOrderValueEgp: rawSettings != null
+            ? (rawSettings['minOrderValueEgp'] as num?)?.toDouble()
+            : null,
+        serviceChargePercent: rawSettings != null
+            ? (rawSettings['serviceChargePercent'] as num?)?.toDouble()
+            : null,
+        vatRatePercent: rawSettings != null
+            ? (rawSettings['vatRatePercent'] as num?)?.toDouble()
+            : null,
+        vatIncludedInPrice: rawSettings != null
+            ? rawSettings['vatIncludedInPrice'] != false
+            : null,
+        allowCashOnCounter: rawSettings != null
+            ? rawSettings['allowCashOnCounter'] != false
+            : null,
+        allowDigitalPayments: rawSettings != null
+            ? rawSettings['allowDigitalPayments'] == true
+            : null,
+        onlinePaymentGatewayLive: rawSettings != null
+            ? rawSettings['onlinePaymentGatewayLive'] == true
+            : null,
+      );
+    }
+
+    final pd = data['personalDiscount'] is Map
+        ? Map<String, dynamic>.from(data['personalDiscount'] as Map)
+        : null;
+    _checkoutContextCache[cafeId] = (
+      loadedAt: DateTime.now(),
+      personalDiscount: pd,
+    );
+    notifyListeners();
+    return pd;
+  }
+
+  Future<Map<String, dynamic>?> validateOfferCode({
+    required String cafeId,
+    required String code,
+  }) {
+    final itemsPayload = _cart
+        .map(
+          (i) => <String, dynamic>{
+            'productId': i.product.id,
+            'quantity': i.quantity,
+            'selectedSize': i.selectedSize,
+            'selectedAddOns': i.selectedAddOns,
+            'selectedSweetness': i.selectedSweetness,
+          },
+        )
+        .toList(growable: false);
+    return _backendService.validateCafeOfferCode(
+      cafeId: cafeId,
+      code: code,
+      items: itemsPayload,
+    );
+  }
+
+  Future<OrderModel?> placeOrder({
+    required String orderType,
+    String paymentMethod = 'كاش عند الاستلام (Cash on Pickup)',
+    String? notes,
+    String? offerCode,
+    String? discountSource,
+    String? loyaltyProgramId,
+    double? discount,
+    String? discountReason,
+  }) async {
+    if (_isPlacingOrder) return null;
+    if (_cart.isEmpty || _cartCafeId == null || _cartCafeName == null)
+      return null;
+    if (activeOrder != null) return null;
+    if (_session == null || _session!.phone.trim().isEmpty) return null;
+
+    _isPlacingOrder = true;
+    notifyListeners();
+    try {
+      final currentCafeId = _cartCafeId!;
+      final currentCafeName = _cartCafeName!;
+      final itemsSig = _cart.map((i) => '${i.lineKey}x${i.quantity}').join('|');
+      final signature = [
+        currentCafeId,
+        itemsSig,
+        orderType,
+        paymentMethod,
+        notes ?? '',
+        discountSource ?? '',
+        offerCode ?? '',
+        loyaltyProgramId ?? '',
+      ].join('::');
+      if (_pendingOrderSignature != signature ||
+          _pendingOrderIdempotencyKey == null) {
+        _pendingOrderSignature = signature;
+        _pendingOrderIdempotencyKey = _newRequestId();
+      }
+      final orderId = _pendingOrderIdempotencyKey!;
+      final cafeIndex = _cafes.indexWhere((c) => c.id == currentCafeId);
+      final currentCafe = cafeIndex >= 0 ? _cafes[cafeIndex] : null;
+      final subtotal = cartSubtotal;
+      final discountAmount = (discount != null && discount > 0)
+          ? discount
+          : 0.0;
+      final afterDiscount = (subtotal - discountAmount) > 0
+          ? (subtotal - discountAmount)
+          : 0.0;
+      final serviceCharge = currentCafe?.serviceChargeFor(afterDiscount) ?? 0.0;
+      final vatAmount =
+          currentCafe?.vatFor(afterDiscount, serviceCharge) ?? 0.0;
+      final total = afterDiscount + serviceCharge + vatAmount;
+
+      final order = OrderModel(
+        id: orderId,
+        cafeId: currentCafeId,
+        cafeName: currentCafeName,
+        customerName: _session!.name.trim().isNotEmpty
+            ? _session!.name.trim()
+            : 'عميل جديد',
+        customerPhone: _session!.phone.trim(),
+        customerNotes: notes,
+        items: List.from(_cart),
+        subtotal: subtotal,
+        serviceCharge: serviceCharge,
+        vatAmount: vatAmount,
+        discount: discountAmount,
+        total: total,
+        offerCode: offerCode,
+        discountReason: discountReason,
+        orderType: orderType,
+        paymentMethod: paymentMethod,
+        status: OrderStatus.received,
+        createdAt: DateTime.now(),
+        estimatedMinutesRemaining: 15,
+      );
+
+      final savedOrder = await _backendService.placeOrder(
+        order,
+        discountSource: discountSource,
+        loyaltyProgramId: loyaltyProgramId,
+      );
+      if (savedOrder == null) {
+        // If the network timed out after the server actually committed the order,
+        // reconcile activeOrder from backend so duplicate taps won't leave stale UI.
+        if (_backendService.lastErrorCode == 'network_error') {
+          await syncCustomerActiveOrder(refreshHistory: true);
+          final synced = activeOrder;
+          if (synced != null &&
+              synced.cafeId == currentCafeId &&
+              DateTime.now().difference(synced.createdAt).inMinutes.abs() <=
+                  2) {
+            _pendingOrderIdempotencyKey = null;
+            _pendingOrderSignature = null;
+            _cart.clear();
+            _cartCafeId = null;
+            _cartCafeName = null;
+            _syncSsePolicy();
+            return synced;
+          }
+        }
+        return null;
+      }
+
+      final confirmedOrder = order.copyWith(
+        id: savedOrder.id,
+        subtotal: savedOrder.subtotal,
+        serviceCharge: savedOrder.serviceCharge,
+        vatAmount: savedOrder.vatAmount,
+        discount: savedOrder.discount,
+        total: savedOrder.total,
+        discountReason: savedOrder.discountReason ?? order.discountReason,
+        paymentMethod: savedOrder.paymentMethod,
+        status: savedOrder.status,
+        backendState: savedOrder.backendState,
+        backendStatus: savedOrder.backendStatus,
+      );
+      _pendingOrderIdempotencyKey = null;
+      _pendingOrderSignature = null;
+      _activeOrder = confirmedOrder;
+      _orderHistory.insert(0, confirmedOrder);
+      _cafeOrders.insert(0, confirmedOrder);
+      if (discountSource == 'loyalty') {
+        // Zero stamps immediately upon redemption to start a clean cycle across all views
+        _loyaltyOrderCounts[currentCafeId] = 0;
+        final existingCard = _loyaltyCardByCafeId[currentCafeId];
+        if (existingCard != null) {
+          final resetCard = existingCard.copyWith(
+            currentStamps: 0,
+            progressCups: 0,
+            remainingCups: existingCard.requiredOrders,
+            isRewardUnlocked: false,
+            ordersCount: existingCard.ordersCount + 1,
+          );
+          _loyaltyCardByCafeId[currentCafeId] = resetCard;
+          _customerLoyaltyCards = _customerLoyaltyCards
+              .map((c) => c.cafeId == currentCafeId ? resetCard : c)
+              .toList(growable: false);
+        }
+      } else if (_hasLoadedLoyaltySummary) {
+        _loyaltyOrderCounts.putIfAbsent(currentCafeId, () => 0);
+      }
+      unawaited(_cacheCustomerOrders());
+      unawaited(refreshCustomerLoyalty());
+
+      // Clear cart & checkout context cache only after the API confirms the persisted order.
+      _checkoutContextCache.remove(currentCafeId);
+      _cart.clear();
+      _cartCafeId = null;
+      _cartCafeName = null;
+
+      _syncSsePolicy();
+      return confirmedOrder;
+    } finally {
+      _isPlacingOrder = false;
       notifyListeners();
     }
   }
@@ -939,7 +1998,11 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  bool addCafeGalleryPhoto(String cafeId, String photoUrl, {int? estimatedRawKb}) {
+  bool addCafeGalleryPhoto(
+    String cafeId,
+    String photoUrl, {
+    int? estimatedRawKb,
+  }) {
     final index = _cafes.indexWhere((c) => c.id == cafeId);
     if (index < 0) return false;
 
@@ -959,7 +2022,8 @@ class AppState extends ChangeNotifier {
     if (index >= 0) {
       final cafe = _cafes[index];
       if (photoIndex >= 0 && photoIndex < cafe.gallery.length) {
-        final updatedGallery = List<String>.from(cafe.gallery)..removeAt(photoIndex);
+        final updatedGallery = List<String>.from(cafe.gallery)
+          ..removeAt(photoIndex);
         _cafes[index] = cafe.copyWith(gallery: updatedGallery);
         notifyListeners();
       }
@@ -972,20 +2036,110 @@ class AppState extends ChangeNotifier {
   List<CafeReview> get allReviews => _reviews;
 
   List<CafeReview> getReviewsForCafe(String cafeId) {
-    return _reviews.where((r) => r.cafeId == cafeId).toList();
+    return _reviews.where((r) => r.cafeId == cafeId).take(5).toList();
   }
 
-  void addCafeReview({
+  Future<void> refreshPublicReviewsForCafe(String cafeId) async {
+    final data = await _backendService.fetchPublicCafeReviews(cafeId);
+    if (data == null) return;
+    final cafeIndex = _cafes.indexWhere((c) => c.id == cafeId);
+    final cafeName = cafeIndex >= 0 ? _cafes[cafeIndex].name : '';
+    final rawComments = data['comments'];
+    if (rawComments is List) {
+      final fetched = rawComments.take(5).map((item) {
+        final m = Map<String, dynamic>.from(item as Map);
+        return CafeReview(
+          id: m['id']?.toString() ?? '',
+          cafeId: cafeId,
+          cafeName: cafeName,
+          orderId: '',
+          customerName: m['customerName']?.toString() ?? 'عميل CupBack',
+          customerPhone: '',
+          rating: (m['rating'] as num?)?.toDouble() ?? 5.0,
+          comment: m['comment']?.toString() ?? '',
+          tags: (m['tags'] is List)
+              ? (m['tags'] as List).map((e) => e.toString()).toList()
+              : const [],
+          ownerReply: m['ownerReply']?.toString() ?? '',
+          createdAt:
+              DateTime.tryParse(m['createdAt']?.toString() ?? '') ??
+              DateTime.now(),
+        );
+      }).toList();
+      _reviews.removeWhere((r) => r.cafeId == cafeId);
+      _reviews.addAll(fetched);
+    }
+    if (cafeIndex >= 0) {
+      final count = (data['reviewCount'] as num?)?.toInt();
+      final avg = (data['averageRating'] as num?)?.toDouble();
+      if (count != null && count >= 0 && avg != null) {
+        _cafes[cafeIndex] = _cafes[cafeIndex].copyWith(
+          rating: count == 0 ? 0.0 : avg,
+          reviewsCount: count,
+        );
+      }
+    }
+    notifyListeners();
+  }
+
+  String? get lastBackendError => _backendService.lastError;
+
+  bool hasCompletedOrderForCafe(String cafeId) {
+    return _orderHistory.any(
+      (order) =>
+          order.cafeId == cafeId && order.status == OrderStatus.completed,
+    );
+  }
+
+  OrderModel? latestReviewableOrderForCafe(String cafeId) {
+    for (final order in _orderHistory) {
+      if (order.cafeId == cafeId &&
+          order.status == OrderStatus.completed &&
+          !order.hasBeenRated &&
+          !_reviews.any((r) => r.cafeId == cafeId && r.orderId == order.id)) {
+        return order;
+      }
+    }
+    return null;
+  }
+
+  Future<bool> reportCafeReview({
+    required String cafeId,
+    required String reviewId,
+    String reason = 'inappropriate',
+  }) {
+    if (_session == null || !isCustomer) return Future.value(false);
+    return _backendService.reportCafeReview(
+      cafeId: cafeId,
+      reviewId: reviewId,
+      reason: reason,
+    );
+  }
+
+  Future<bool> addCafeReview({
     required String cafeId,
     required String orderId,
     required double rating,
     required String comment,
+    String? orderCustomerPhone,
     List<String> tags = const [],
-  }) {
+  }) async {
     final cafeIndex = _cafes.indexWhere((c) => c.id == cafeId);
     final cafeName = cafeIndex >= 0 ? _cafes[cafeIndex].name : 'كافيه';
     final customerName = _session?.name ?? 'عميل كاب باك';
-    final customerPhone = _session?.phone ?? '01012345678';
+    final customerPhone = resolveReviewPhone(
+      orderPhone: orderCustomerPhone,
+      sessionPhone: _session?.phone,
+    );
+    final submitted = await _backendService.submitCafeReview(
+      cafeId: cafeId,
+      orderId: orderId,
+      customerName: customerName,
+      rating: rating,
+      comment: comment,
+      tags: tags,
+    );
+    if (!submitted) return false;
 
     final review = CafeReview(
       id: 'rev_${DateTime.now().millisecondsSinceEpoch}',
@@ -1007,7 +2161,9 @@ class AppState extends ChangeNotifier {
       final cafe = _cafes[cafeIndex];
       final currentTotalRating = cafe.rating * cafe.reviewsCount;
       final newReviewsCount = cafe.reviewsCount + 1;
-      final newRating = double.parse(((currentTotalRating + rating) / newReviewsCount).toStringAsFixed(1));
+      final newRating = double.parse(
+        ((currentTotalRating + rating) / newReviewsCount).toStringAsFixed(1),
+      );
 
       _cafes[cafeIndex] = cafe.copyWith(
         rating: newRating,
@@ -1026,36 +2182,53 @@ class AppState extends ChangeNotifier {
     }
 
     notifyListeners();
+    await _cacheCustomerOrders();
+    unawaited(refreshPublicReviewsForCafe(cafeId));
+    return true;
   }
 
   // ---------------------------------------------------------------------------
   // Café Live Orders & KDS Workflow
   // ---------------------------------------------------------------------------
   List<OrderModel> getCafeOrders(String cafeId) {
-    return _cafeOrders;
+    return _cafeOrders.where((order) => order.cafeId == cafeId).toList();
   }
 
   void updateCafeOrderStatus(String orderId, OrderStatus newStatus) {
-    final idx = _cafeOrders.indexWhere((o) => o.id == orderId);
+    final idx = _cafeOrders.indexWhere(
+      (o) => o.id == orderId || '#${o.id}' == orderId,
+    );
     if (idx >= 0) {
       _cafeOrders[idx].status = newStatus;
     }
-    if (_activeOrder != null && _activeOrder!.id == orderId) {
+    if (_activeOrder != null &&
+        (_activeOrder!.id == orderId || '#${_activeOrder!.id}' == orderId)) {
       _activeOrder!.status = newStatus;
       if (newStatus == OrderStatus.completed) {
         _activeOrder!.estimatedMinutesRemaining = 0;
       }
     }
-    final hIdx = _orderHistory.indexWhere((o) => o.id == orderId);
+    final hIdx = _orderHistory.indexWhere(
+      (o) => o.id == orderId || '#${o.id}' == orderId,
+    );
     if (hIdx >= 0) {
       _orderHistory[hIdx].status = newStatus;
     }
     notifyListeners();
+    _backendService
+        .updateOrderStatus(orderId, newStatus)
+        .catchError((_) => false);
   }
 
-  void recordCustomerStamp({required String cafeId, required String phone, int cups = 1}) {
+  void recordCustomerStamp({
+    required String cafeId,
+    required String phone,
+    int cups = 1,
+  }) {
     final cleanPhone = normalizePhone(phone);
-    final custIdx = _cafeCustomers.indexWhere((c) => normalizePhone(c.phone) == cleanPhone);
+    final custIdx = _cafeCustomers.indexWhere(
+      (c) => normalizePhone(c.phone) == cleanPhone,
+    );
     if (custIdx >= 0) {
       final current = _cafeCustomers[custIdx];
       _cafeCustomers[custIdx] = current.copyWith(
@@ -1079,6 +2252,9 @@ class AppState extends ChangeNotifier {
       );
     }
     notifyListeners();
+    _backendService
+        .recordCustomerStamp(cafeId, cleanPhone, cups)
+        .catchError((_) => false);
   }
 
   // ---------------------------------------------------------------------------
@@ -1090,11 +2266,15 @@ class AppState extends ChangeNotifier {
       final pIndex = menu.indexWhere((p) => p.id == productId);
       if (pIndex >= 0) {
         final current = menu[pIndex];
-        final updated = current.copyWith(isAvailable: !current.isAvailable);
+        final newAvail = !current.isAvailable;
+        final updated = current.copyWith(isAvailable: newAvail);
         final newMenu = List<Product>.from(menu);
         newMenu[pIndex] = updated;
         _cafes[i] = _cafes[i].copyWith(menu: newMenu);
         notifyListeners();
+        _backendService
+            .toggleProductStock(_cafes[i].id, productId, newAvail)
+            .catchError((_) => false);
         return;
       }
     }
@@ -1103,9 +2283,11 @@ class AppState extends ChangeNotifier {
   void addProduct(String cafeId, Product product) {
     final cIndex = _cafes.indexWhere((c) => c.id == cafeId);
     if (cIndex >= 0) {
-      final newMenu = List<Product>.from(_cafes[cIndex].menu)..insert(0, product);
+      final newMenu = List<Product>.from(_cafes[cIndex].menu)
+        ..insert(0, product);
       _cafes[cIndex] = _cafes[cIndex].copyWith(menu: newMenu);
       notifyListeners();
+      _backendService.addProduct(cafeId, product).catchError((_) => null);
     }
   }
 
@@ -1118,6 +2300,9 @@ class AppState extends ChangeNotifier {
         newMenu[pIndex] = product;
         _cafes[i] = _cafes[i].copyWith(menu: newMenu);
         notifyListeners();
+        _backendService
+            .updateProduct(_cafes[i].id, product)
+            .catchError((_) => false);
         return;
       }
     }
@@ -1128,9 +2313,13 @@ class AppState extends ChangeNotifier {
       final menu = _cafes[i].menu;
       final pIndex = menu.indexWhere((p) => p.id == productId);
       if (pIndex >= 0) {
+        final cafeId = _cafes[i].id;
         final newMenu = List<Product>.from(menu)..removeAt(pIndex);
         _cafes[i] = _cafes[i].copyWith(menu: newMenu);
         notifyListeners();
+        _backendService
+            .deleteProduct(cafeId, productId)
+            .catchError((_) => false);
         return;
       }
     }
@@ -1139,8 +2328,90 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // Ultra-Flexible Offers & Loyalty Management
   // ---------------------------------------------------------------------------
+  Future<void> refreshPublicOffers() async {
+    if (_isLoadingPublicOffers) return;
+    _isLoadingPublicOffers = true;
+    notifyListeners();
+    try {
+      final minBatchForPins = max(
+        _publicOffersPageSize,
+        offersScreenConfig.activePinnedOfferIds.length,
+      );
+      final initialLimit = min(
+        minBatchForPins,
+        offersScreenConfig.maxOffers,
+      ).clamp(1, 100);
+      final page = await _backendService.fetchPublicOffersPage(
+        limit: initialLimit,
+        offset: 0,
+      );
+      if (page == null) return;
+      _offers
+        ..clear()
+        ..addAll(page.offers);
+      _publicOffersOffset = page.offers.length;
+      _hasMorePublicOffers = page.hasMore;
+      _publicOffersLoaded = true;
+    } catch (_) {
+    } finally {
+      _isLoadingPublicOffers = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadMorePublicOffers() async {
+    if (_isLoadingPublicOffers ||
+        _isLoadingMorePublicOffers ||
+        !hasMorePublicOffers) {
+      return;
+    }
+    final remainingCapacity =
+        min(_maxLoadedPublicOffers, offersScreenConfig.maxOffers) -
+        _offers.length;
+    if (remainingCapacity <= 0) return;
+
+    _isLoadingMorePublicOffers = true;
+    notifyListeners();
+    try {
+      final page = await _backendService.fetchPublicOffersPage(
+        limit: min(_publicOffersPageSize, remainingCapacity).clamp(1, 100),
+        offset: _publicOffersOffset,
+      );
+      if (page == null) return;
+      final existingIds = _offers.map((o) => o.id).toSet();
+      for (final offer in page.offers) {
+        if (_offers.length >=
+            min(_maxLoadedPublicOffers, offersScreenConfig.maxOffers)) {
+          break;
+        }
+        if (existingIds.add(offer.id)) {
+          _offers.add(offer);
+        }
+      }
+      _publicOffersOffset += page.offers.length;
+      _hasMorePublicOffers = page.hasMore && page.offers.isNotEmpty;
+    } catch (_) {
+    } finally {
+      _isLoadingMorePublicOffers = false;
+      notifyListeners();
+    }
+  }
+
   List<CafeOffer> getOffersForCafe(String cafeId) {
     return _offers.where((o) => o.cafeId == cafeId).toList();
+  }
+
+  Future<void> refreshOffersForCafe(String cafeId) async {
+    try {
+      final remoteOffers = await _backendService.fetchCafeOffers(cafeId);
+      if (remoteOffers != null) {
+        _offers.removeWhere((o) => o.cafeId == cafeId);
+        _offers.addAll(remoteOffers);
+        notifyListeners();
+      }
+    } catch (e) {
+      // Keep existing local offers on network fallback
+    }
   }
 
   void addCafeOffer(CafeOffer offer) {
@@ -1151,7 +2422,9 @@ class AppState extends ChangeNotifier {
       _cafes[cIndex] = _cafes[cIndex].copyWith(
         activeOffer: offer.title,
         activeOfferDetails: offer.description,
-        requiredOrdersForReward: offer.requiredCups > 0 ? offer.requiredCups : _cafes[cIndex].requiredOrdersForReward,
+        requiredOrdersForReward: offer.requiredCups > 0
+            ? offer.requiredCups
+            : _cafes[cIndex].requiredOrdersForReward,
       );
     }
     notifyListeners();
@@ -1174,7 +2447,9 @@ class AppState extends ChangeNotifier {
   void updateCafeRequiredCups(String cafeId, int requiredCups) {
     final cIndex = _cafes.indexWhere((c) => c.id == cafeId);
     if (cIndex >= 0) {
-      _cafes[cIndex] = _cafes[cIndex].copyWith(requiredOrdersForReward: requiredCups);
+      _cafes[cIndex] = _cafes[cIndex].copyWith(
+        requiredOrdersForReward: requiredCups,
+      );
       notifyListeners();
     }
   }
@@ -1217,272 +2492,353 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------------------
   // Authentication & Unified Login
   // ---------------------------------------------------------------------------
-  bool isCafeOwnerPhone(String phone, [String? name]) {
-    final clean = normalizePhone(phone);
-    if (_adminApprovedCafes.containsKey(clean)) return true;
-    for (final cafe in _cafes) {
-      if (normalizePhone(cafe.phone) == clean) return true;
-    }
-    if (name != null) {
-      final n = name.trim().toLowerCase();
-      if (n.contains('طارق') || n.contains('كابتن') || n.contains('باريستا') || n.contains('زيتون')) {
-        return true;
-      }
-    }
-    return false;
-  }
 
-  Map<String, AdminCafePartner> get adminApprovedCafes => _adminApprovedCafes;
+  String? get ownerCafeId => _backendService.ownerCafeId;
 
-  AuthResult login({
-    required String name,
+  Future<AuthResult> loginAsCafeOwner({
     required String phone,
-  }) {
-    final cleanPhone = normalizePhone(phone);
-    final isArabic = _locale.languageCode == 'ar';
-    final trimmedName = name.trim();
-
-    if (cleanPhone.isEmpty || cleanPhone.length < 9) {
+    required String password,
+  }) async {
+    final result = await _backendService.loginCafeOwner(phone, password);
+    if (result == null) {
       return AuthResult(
         success: false,
-        errorMessage: isArabic
-            ? 'يرجى إدخال رقم هاتف محمول صحيح (11 رقم).'
-            : 'Please enter a valid phone number (11 digits).',
+        errorMessage: _locale.languageCode == 'ar'
+            ? 'بيانات الدخول غير صحيحة أو تعذر الاتصال بالسيرفر.'
+            : 'Invalid credentials or server unavailable.',
       );
     }
-
-    // 1. If phone belongs to a pre-approved partner Café Owner (Admin configured)
-    AdminCafePartner? partner = _adminApprovedCafes[cleanPhone];
-    if (partner == null) {
-      for (final cafe in _cafes) {
-        if (normalizePhone(cafe.phone) == cleanPhone) {
-          partner = AdminCafePartner(
-            cafeId: cafe.id,
-            cafeName: cafe.name,
-            ownerName: trimmedName.isNotEmpty ? trimmedName : 'كابتن طارق',
-            phone: cleanPhone,
-            pinCode: '1234',
-          );
-          break;
-        }
-      }
-    }
-    if (partner == null) {
-      final n = trimmedName.toLowerCase();
-      if (n.contains('طارق') || n.contains('كابتن') || n.contains('باريستا') || n.contains('زيتون')) {
-        partner = AdminCafePartner(
-          cafeId: 'cafe_1',
-          cafeName: 'مقهى الزيتون',
-          ownerName: trimmedName,
-          phone: cleanPhone,
-          pinCode: '1234',
-        );
-      }
-    }
-
-    if (partner != null) {
-      final businessSession = UserSession(
-        name: trimmedName.isNotEmpty ? trimmedName : partner.ownerName,
-        phone: cleanPhone,
-        role: UserRole.businessOwner,
-        businessName: partner.cafeName,
-        ownerContactPhone: cleanPhone,
-        isActivated: true,
-        createdAt: DateTime.now(),
-      );
-
-      _session = businessSession;
-      _registeredUsersByPhone[cleanPhone] = businessSession;
-      notifyListeners();
-
-      return AuthResult(
-        success: true,
-        infoMessage: isArabic
-            ? 'أهلاً بك يا ${businessSession.name}! تم الدخول المباشر للوحة تحكم (${partner.cafeName}).'
-            : 'Welcome ${businessSession.name}! Logged into (${partner.cafeName}) dashboard.',
-      );
-    }
-
-    // 2. Regular Client / Customer
-    if (_registeredUsersByPhone.containsKey(cleanPhone)) {
-      final existingUser = _registeredUsersByPhone[cleanPhone]!;
-      final updated = existingUser.copyWith(
-        name: trimmedName.isNotEmpty ? trimmedName : existingUser.name,
-      );
-      _session = updated;
-      _registeredUsersByPhone[cleanPhone] = updated;
-      notifyListeners();
-
-      return AuthResult(
-        success: true,
-        infoMessage: isArabic
-            ? 'مرحباً بعودتك يا ${updated.name}!'
-            : 'Welcome back, ${updated.name}!',
-      );
-    }
-
-    // New Customer Account
-    final newCustomer = UserSession(
-      name: trimmedName.isNotEmpty ? trimmedName : (isArabic ? 'عميل كاب باك' : 'CupBack Customer'),
-      phone: cleanPhone,
-      role: UserRole.customer,
+    final cafeId = result['cafeId'] as String;
+    final matchingCafe = _cafes.where((cafe) => cafe.id == cafeId);
+    final cafeName = matchingCafe.isEmpty ? cafeId : matchingCafe.first.name;
+    _session = UserSession(
+      name: result['name']?.toString() ?? 'Cafe Owner',
+      phone: normalizePhone(phone),
+      role: UserRole.businessOwner,
+      businessName: cafeName,
+      ownerContactPhone: normalizePhone(phone),
       isActivated: true,
       createdAt: DateTime.now(),
     );
-
-    _registeredUsersByPhone[cleanPhone] = newCustomer;
-    _session = newCustomer;
+    if (!await refreshOwnerData(cafeId)) {
+      _backendService.logoutCafeOwner();
+      _session = null;
+      return AuthResult(
+        success: false,
+        errorMessage: _locale.languageCode == 'ar'
+            ? 'تم التحقق من الدخول لكن تعذر تحميل بيانات الكافيه.'
+            : 'Signed in, but cafe data could not be loaded.',
+      );
+    }
+    _isGuest = false;
+    _backendService.refreshLiveEventsAuthentication(connect: false);
+    _syncSsePolicy();
     notifyListeners();
-
     return AuthResult(
       success: true,
-      infoMessage: isArabic
-          ? 'مرحباً بك يا ${newCustomer.name} في CupBack!'
-          : 'Welcome to CupBack, ${newCustomer.name}!',
+      infoMessage: _locale.languageCode == 'ar'
+          ? 'تم تسجيل دخول صاحب الكافيه.'
+          : 'Cafe owner signed in.',
     );
   }
 
-  AuthResult verifyOtpOrPin({
+  Future<bool> refreshOwnerData(String cafeId) async {
+    final raw = await _backendService.fetchOwnerDashboard(cafeId);
+    if (raw == null) {
+      if (_backendService.ownerSessionRejected) {
+        _backendService.logoutCafeOwner();
+        _session = null;
+        notifyListeners();
+      }
+      return false;
+    }
+    final cafeIndex = _cafes.indexWhere((cafe) => cafe.id == cafeId);
+    if (cafeIndex >= 0) {
+      _cafes[cafeIndex] = Cafe.fromJson(raw);
+      _loadedCafeDetails.add(cafeId);
+    }
+    final rawOrders = raw['orders'];
+    if (rawOrders is List) {
+      _cafeOrders.removeWhere((order) => order.cafeId == cafeId);
+      _cafeOrders.addAll(
+        rawOrders.whereType<Map>().map((entry) {
+          final order = Map<String, dynamic>.from(entry);
+          return OrderModel.fromJson({
+            ...order,
+            'itemsText': order['items'],
+            'items': order['itemsDetails'] is List
+                ? order['itemsDetails']
+                : const [],
+          });
+        }),
+      );
+    }
+    final rawCustomers = raw['customers'];
+    if (rawCustomers is List) {
+      _cafeCustomers
+        ..clear()
+        ..addAll(
+          rawCustomers.whereType<Map>().map((entry) {
+            final customer = Map<String, dynamic>.from(entry);
+            return CafeCustomer(
+              id: customer['id']?.toString() ?? '',
+              name: customer['name']?.toString() ?? '',
+              phone: customer['phone']?.toString() ?? '',
+              totalOrders: (customer['orders'] as num?)?.toInt() ?? 0,
+              stampsCount: (customer['stampsCount'] as num?)?.toInt() ?? 0,
+              totalSpent: (customer['totalSpent'] as num?)?.toDouble() ?? 0,
+              isVip: customer['segmentKey']?.toString() == 'vip',
+              lastVisit:
+                  DateTime.tryParse(customer['lastVisit']?.toString() ?? '') ??
+                  DateTime.now(),
+            );
+          }),
+        );
+    }
+    return true;
+  }
+
+  String _customerAuthErrorMessage() {
+    final isArabic = _locale.languageCode == 'ar';
+    switch (_backendService.lastErrorCode) {
+      case 'invalid_phone':
+        return isArabic
+            ? 'رقم الهاتف غير صحيح.'
+            : 'Enter a valid phone number.';
+      case 'invalid_name':
+        return isArabic ? 'يرجى إدخال اسمك.' : 'Enter your name.';
+      case 'resend_cooldown':
+        return isArabic
+            ? 'انتظر قليلًا قبل طلب رمز جديد.'
+            : 'Wait before requesting another code.';
+      case 'rate_limited':
+        return isArabic
+            ? 'طلبات كثيرة. حاول مرة أخرى لاحقًا.'
+            : 'Too many requests. Try again later.';
+      case 'invalid_or_expired':
+        return isArabic
+            ? 'رمز التحقق غير صحيح أو انتهت صلاحيته.'
+            : 'The verification code is invalid or expired.';
+      case 'phone_unavailable':
+        return isArabic
+            ? 'لا يمكن استخدام رقم الهاتف هذا.'
+            : 'This phone number cannot be used.';
+      case 'sms_delivery_failed':
+        return isArabic
+            ? 'تعذر إرسال رسالة التحقق. حاول لاحقًا.'
+            : 'The verification message could not be sent.';
+      case 'network_error':
+        return isArabic
+            ? 'تعذر الاتصال بالخادم.'
+            : 'Could not reach the server.';
+      default:
+        return _backendService.lastError ??
+            (isArabic
+                ? 'تعذر إكمال العملية.'
+                : 'The request could not be completed.');
+    }
+  }
+
+  Future<AuthResult> requestCustomerOtp({
     required String name,
     required String phone,
+  }) async {
+    final data = await _backendService.requestCustomerOtp(
+      name: name.trim(),
+      phone: phone.trim(),
+    );
+    if (data == null || data['challengeId'] is! String) {
+      return AuthResult(
+        success: false,
+        errorMessage: _customerAuthErrorMessage(),
+      );
+    }
+    return AuthResult(
+      success: true,
+      challengeId: data['challengeId'] as String,
+      developmentCode: data['developmentCode']?.toString(),
+      expiresInSeconds: data['expiresInSeconds'] as int?,
+      resendAfterSeconds: data['resendAfterSeconds'] as int?,
+      infoMessage: _locale.languageCode == 'ar'
+          ? 'إذا كان الرقم صالحًا، فسيصلك رمز التحقق.'
+          : 'If the number is valid, a verification code has been sent.',
+    );
+  }
+
+  Future<AuthResult> verifyCustomerOtp({
+    required String name,
+    required String phone,
+    required String challengeId,
     required String code,
-  }) {
-    final cleanPhone = normalizePhone(phone);
-    final isArabic = _locale.languageCode == 'ar';
-    final trimmedName = name.trim();
-
-    // 1. Partner Café verification (Requires correct Partner PIN)
-    AdminCafePartner? partner = _adminApprovedCafes[cleanPhone];
-    if (partner == null) {
-      for (final cafe in _cafes) {
-        if (normalizePhone(cafe.phone) == cleanPhone) {
-          partner = AdminCafePartner(
-            cafeId: cafe.id,
-            cafeName: cafe.name,
-            ownerName: trimmedName.isNotEmpty ? trimmedName : 'كابتن طارق',
-            phone: cleanPhone,
-            pinCode: '1234',
-          );
-          break;
-        }
-      }
-    }
-    if (partner == null) {
-      final n = trimmedName.toLowerCase();
-      if (n.contains('طارق') || n.contains('كابتن') || n.contains('باريستا') || n.contains('زيتون')) {
-        partner = AdminCafePartner(
-          cafeId: 'cafe_1',
-          cafeName: 'مقهى الزيتون',
-          ownerName: trimmedName,
-          phone: cleanPhone,
-          pinCode: '1234',
-        );
-      }
-    }
-
-    if (partner != null) {
-      if (code != partner.pinCode && code != '1234') {
+  }) async {
+    try {
+      final customer = await _backendService.verifyCustomerOtp(
+        challengeId: challengeId,
+        code: code,
+        name: name.trim(),
+      );
+      if (customer == null || customer['customer'] is! Map) {
         return AuthResult(
           success: false,
-          errorMessage: isArabic
-              ? 'الرمز السري غير صحيح. يرجى التأكد وإعادة المحاولة.'
-              : 'Incorrect PIN code. Please try again.',
+          errorMessage: _customerAuthErrorMessage(),
         );
       }
-
-      final businessSession = UserSession(
-        name: trimmedName.isNotEmpty ? trimmedName : partner.ownerName,
-        phone: cleanPhone,
-        role: UserRole.businessOwner,
-        businessName: partner.cafeName,
-        ownerContactPhone: cleanPhone,
-        isActivated: true,
-        createdAt: DateTime.now(),
+      _isGuest = false;
+      _session = _customerSessionFromMap(
+        Map<String, dynamic>.from(customer['customer'] as Map),
       );
-
-      _session = businessSession;
-      _registeredUsersByPhone[cleanPhone] = businessSession;
+      await _loadFavoriteCafes();
+      _backendService.refreshLiveEventsAuthentication(connect: false);
+      unawaited(PushNotificationService.initialize());
+      await _restoreCachedOrders();
+      await syncCustomerActiveOrder(refreshHistory: true);
+      _syncSsePolicy();
       notifyListeners();
-
       return AuthResult(
         success: true,
-        infoMessage: isArabic
-            ? 'أهلاً بك يا ${businessSession.name}! تم تأكيد الدخول الآمن للوحة تحكم (${partner.cafeName}).'
-            : 'Welcome ${businessSession.name}! Logged into (${partner.cafeName}) dashboard.',
+        infoMessage: _locale.languageCode == 'ar'
+            ? 'تم التحقق من رقمك وتسجيل الدخول بنجاح.'
+            : 'Your phone was verified and you are signed in.',
       );
-    }
-
-    // 2. Regular Customer verification (4-digit OTP)
-    if (code.length < 4) {
+    } on PlatformException {
       return AuthResult(
         success: false,
-        errorMessage: isArabic
-            ? 'يرجى إدخال رمز التحقق المكون من 4 أرقام.'
-            : 'Please enter a 4-digit verification code.',
+        errorMessage: _locale.languageCode == 'ar'
+            ? 'تعذر حفظ جلسة الدخول بأمان.'
+            : 'The customer session could not be stored securely.',
       );
     }
+  }
 
-    if (_registeredUsersByPhone.containsKey(cleanPhone)) {
-      final existingUser = _registeredUsersByPhone[cleanPhone]!;
-      final updated = existingUser.copyWith(
-        name: trimmedName.isNotEmpty ? trimmedName : existingUser.name,
-      );
-      _session = updated;
-      _registeredUsersByPhone[cleanPhone] = updated;
-      notifyListeners();
-
+  Future<AuthResult> requestPhoneChangeOtp({required String phone}) async {
+    final data = await _backendService.requestPhoneChangeOtp(phone.trim());
+    if (data == null || data['challengeId'] is! String) {
       return AuthResult(
-        success: true,
-        infoMessage: isArabic
-            ? 'مرحباً بعودتك يا ${updated.name}!'
-            : 'Welcome back, ${updated.name}!',
+        success: false,
+        errorMessage: _customerAuthErrorMessage(),
       );
     }
-
-    final newCustomer = UserSession(
-      name: trimmedName.isNotEmpty ? trimmedName : (isArabic ? 'عميل كاب باك' : 'CupBack Customer'),
-      phone: cleanPhone,
-      role: UserRole.customer,
-      isActivated: true,
-      createdAt: DateTime.now(),
-    );
-
-    _registeredUsersByPhone[cleanPhone] = newCustomer;
-    _session = newCustomer;
-    notifyListeners();
-
     return AuthResult(
       success: true,
-      infoMessage: isArabic
-          ? 'مرحباً بك يا ${newCustomer.name} في CupBack!'
-          : 'Welcome to CupBack, ${newCustomer.name}!',
+      challengeId: data['challengeId'] as String,
+      developmentCode: data['developmentCode']?.toString(),
+      expiresInSeconds: data['expiresInSeconds'] as int?,
+      resendAfterSeconds: data['resendAfterSeconds'] as int?,
     );
   }
 
-  AuthResult loginAsCustomer({
-    required String name,
-    required String phone,
-  }) => login(name: name, phone: phone);
-
-  void logout() {
-    _session = null;
-    notifyListeners();
+  Future<AuthResult> verifyPhoneChangeOtp({
+    required String challengeId,
+    required String code,
+  }) async {
+    try {
+      final result = await _backendService.verifyPhoneChangeOtp(
+        challengeId: challengeId,
+        code: code,
+      );
+      if (result == null || result['customer'] is! Map) {
+        return AuthResult(
+          success: false,
+          errorMessage: _customerAuthErrorMessage(),
+        );
+      }
+      _session = _customerSessionFromMap(
+        Map<String, dynamic>.from(result['customer'] as Map),
+      );
+      await _loadFavoriteCafes();
+      unawaited(PushNotificationService.initialize());
+      notifyListeners();
+      return AuthResult(
+        success: true,
+        infoMessage: _locale.languageCode == 'ar'
+            ? 'تم تحديث رقم هاتفك والتحقق منه.'
+            : 'Your phone number was updated and verified.',
+      );
+    } on PlatformException {
+      return AuthResult(
+        success: false,
+        errorMessage: _locale.languageCode == 'ar'
+            ? 'تعذر حفظ جلسة الدخول بأمان.'
+            : 'The customer session could not be stored securely.',
+      );
+    }
   }
 
-  void updateUserProfile({
-    required String name,
-    required String phone,
-  }) {
-    if (_session != null) {
-      final cleanPhone = normalizePhone(phone);
-      final updated = _session!.copyWith(
-        name: name.trim().isNotEmpty ? name.trim() : _session!.name,
-        phone: cleanPhone.isNotEmpty ? cleanPhone : _session!.phone,
-      );
-      _session = updated;
-      _registeredUsersByPhone[updated.phone] = updated;
-      notifyListeners();
+  Future<void> logout() async {
+    final wasCustomer = _session?.isCustomer == true;
+    _customerOrderUpdates.clear();
+    _pendingNotificationOrder = null;
+    _pendingMarketingNotificationOpen = null;
+    _session = null;
+    _isGuest = false;
+    _favoriteCafeIds.clear();
+    _activeOrder = null;
+    if (wasCustomer) {
+      _orderHistory.clear();
+      _loyaltyOrderCounts.clear();
+      _hasLoadedLoyaltySummary = false;
+      _customerLoyaltyCards = [];
+      _loyaltyCardByCafeId.clear();
+      _hasLoadedCustomerLoyaltyCards = false;
     }
+    _backendService.stopLiveEventsStream();
+    notifyListeners();
+    if (wasCustomer) {
+      await PushNotificationService.logoutCustomerSession();
+    }
+    _backendService.logoutCafeOwner();
+  }
+
+  Future<bool> deleteCustomerAccount() async {
+    if (!isCustomer) return false;
+    final phone = _session?.phone;
+    final sessionId = _session?.id;
+    final deleted = await _backendService.deleteCustomerAccount();
+    if (!deleted) return false;
+    _customerOrderUpdates.clear();
+    _pendingNotificationOrder = null;
+    _pendingMarketingNotificationOpen = null;
+    _session = null;
+    _isGuest = false;
+    _favoriteCafeIds.clear();
+    _activeOrder = null;
+    _orderHistory.clear();
+    _loyaltyOrderCounts.clear();
+    _hasLoadedLoyaltySummary = false;
+    _customerLoyaltyCards = [];
+    _loyaltyCardByCafeId.clear();
+    _hasLoadedCustomerLoyaltyCards = false;
+    _cart.clear();
+    _cartCafeId = null;
+    _cartCafeName = null;
+    _backendService.stopLiveEventsStream();
+    if (phone != null && phone.isNotEmpty) {
+      await _clearLegacyPrefsOrderCache(phone);
+      await _backendService.deleteSecureCustomerOrdersJson(phone);
+    }
+    if (sessionId != null && sessionId.isNotEmpty) {
+      await _backendService.deleteSecureCustomerOrdersJson(sessionId);
+    }
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> updateCustomerProfileName({required String name}) async {
+    final current = _session;
+    if (current?.isCustomer != true || current?.id == null) return false;
+    final requestedName = name.trim();
+    if (requestedName.isEmpty) return false;
+    if (requestedName == current!.name.trim()) return true;
+    final updated = await _backendService.updateCustomerName(requestedName);
+    if (_session?.id != current.id || _session?.isCustomer != true) {
+      return false;
+    }
+    if (updated == null || updated['id'] != current.id) return false;
+    final canonicalName = updated['name']?.toString().trim() ?? '';
+    if (canonicalName.isEmpty) return false;
+    _session = current.copyWith(name: canonicalName);
+    notifyListeners();
+    return true;
   }
 }
 

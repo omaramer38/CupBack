@@ -27,6 +27,19 @@ class _CafeDashboardScreenState extends State<CafeDashboardScreen> {
   final TextEditingController _menuSearchController = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final appState = AppStateScope.maybeOf(context);
+      if (appState != null) {
+        final cafeId = appState.ownerCafeId ?? 'cafe_1';
+        appState.refreshOwnerData(cafeId);
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _orderSearchController.dispose();
     _menuSearchController.dispose();
@@ -214,7 +227,7 @@ class _CafeDashboardScreenState extends State<CafeDashboardScreen> {
                         final phone = phoneController.text.trim().isNotEmpty
                             ? phoneController.text.trim()
                             : '01012345678';
-                        final cafeId = 'cafe_1';
+                        final cafeId = appState.ownerCafeId ?? 'cafe_1';
 
                         appState.recordCustomerStamp(cafeId: cafeId, phone: phone, cups: cupsToStamp);
                         Navigator.pop(ctx);
@@ -927,7 +940,7 @@ class _CafeDashboardScreenState extends State<CafeDashboardScreen> {
         ? rawCafeName.split('(').first.trim()
         : rawCafeName;
 
-    final cafeId = 'cafe_1';
+    final cafeId = appState.ownerCafeId ?? 'cafe_1';
     final allOrders = appState.getCafeOrders(cafeId);
 
     // Filter live orders

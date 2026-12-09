@@ -1,7 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
-/// A silky-smooth staggered entrance animation that fades in and slides up.
-/// Perfect for lists, cards, and section headers to bring screens to life.
 class FadeSlideTransition extends StatefulWidget {
   final Widget child;
   final Duration duration;
@@ -12,10 +11,10 @@ class FadeSlideTransition extends StatefulWidget {
   const FadeSlideTransition({
     super.key,
     required this.child,
-    this.duration = const Duration(milliseconds: 500),
+    this.duration = const Duration(milliseconds: 300),
     this.delay = Duration.zero,
-    this.offsetDistance = 24.0,
-    this.curve = Curves.easeOutCubic,
+    this.offsetDistance = 14.0,
+    this.curve = Curves.easeOutQuart,
   });
 
   @override
@@ -24,25 +23,31 @@ class FadeSlideTransition extends StatefulWidget {
 
 class _FadeSlideTransitionState extends State<FadeSlideTransition>
     with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-  late Animation<double> _fadeAnimation;
-  late Animation<Offset> _slideAnimation;
+  late final AnimationController _controller;
+  late final Animation<double> _fadeAnimation;
+  late final Animation<Offset> _slideAnimation;
+  Timer? _delayTimer;
 
   @override
   void initState() {
     super.initState();
     _controller = AnimationController(vsync: this, duration: widget.duration);
 
-    _fadeAnimation = CurvedAnimation(parent: _controller, curve: widget.curve);
+    final curved = CurvedAnimation(parent: _controller, curve: widget.curve);
+    _fadeAnimation = curved;
     _slideAnimation = Tween<Offset>(
       begin: Offset(0, widget.offsetDistance),
       end: Offset.zero,
-    ).animate(CurvedAnimation(parent: _controller, curve: widget.curve));
+    ).animate(curved);
 
-    if (widget.delay == Duration.zero) {
+    final clampedDelay = widget.delay > const Duration(milliseconds: 320)
+        ? const Duration(milliseconds: 320)
+        : widget.delay;
+
+    if (clampedDelay <= Duration.zero) {
       _controller.forward();
     } else {
-      Future.delayed(widget.delay, () {
+      _delayTimer = Timer(clampedDelay, () {
         if (mounted) {
           _controller.forward();
         }
@@ -52,6 +57,7 @@ class _FadeSlideTransitionState extends State<FadeSlideTransition>
 
   @override
   void dispose() {
+    _delayTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -60,12 +66,13 @@ class _FadeSlideTransitionState extends State<FadeSlideTransition>
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: _controller,
-      builder: (context, child) {
+      child: widget.child,
+      builder: (context, cachedChild) {
         return Opacity(
           opacity: _fadeAnimation.value.clamp(0.0, 1.0),
           child: Transform.translate(
             offset: _slideAnimation.value,
-            child: widget.child,
+            child: cachedChild,
           ),
         );
       },

@@ -1,0 +1,113 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cupback_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgrespassword}
+      POSTGRES_DB: cupback_db
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d cupback_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: cupback_redis
+    restart: always
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-cupback-local-redis}
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD:-cupback-local-redis}"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: cupback_api
+    restart: always
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      STORAGE_DRIVER: postgres
+      PORT: 3000
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgrespassword@postgres:5432/cupback_db?schema=public&connection_limit=10}
+      PRISMA_CONNECTION_LIMIT: ${PRISMA_CONNECTION_LIMIT:-10}
+      REDIS_URL: ${REDIS_URL:-redis://:cupback-local-redis@redis:6379}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-30000}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      SMS_PROVIDER: ${SMS_PROVIDER:-mock}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:-cupback-local-dev-auth-token-secret-change-me}
+      OTP_HASH_SECRET: ${OTP_HASH_SECRET:-cupback-local-dev-otp-hash-secret-change-me}
+    stop_grace_period: 35s
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  worker:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: cupback_worker
+    restart: always
+    command: ["node", "jobs/worker.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      STORAGE_DRIVER: postgres
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:postgrespassword@postgres:5432/cupback_db?schema=public&connection_limit=10}
+      PRISMA_CONNECTION_LIMIT: ${PRISMA_CONNECTION_LIMIT:-10}
+      REDIS_URL: ${REDIS_URL:-redis://:cupback-local-redis@redis:6379}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "import('ioredis').then(async ({default:R})=>{const r=new R(process.env.REDIS_URL);try{const v=await r.get('cupback:v1:worker:heartbeat');process.exit(v?0:1);}catch{process.exit(1);}finally{r.disconnect();}})"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  pgadmin:
+    profiles:
+      - development
+    image: dpage/pgadmin4:latest
+    container_name: cupback_pgadmin
+    restart: always
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@cupback.local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-cupback-local-pgadmin}
+    ports:
+      - "127.0.0.1:5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:

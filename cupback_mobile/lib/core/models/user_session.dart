@@ -4,6 +4,7 @@ enum UserRole {
 }
 
 class UserSession {
+  final String? id;
   final String name;
   final String phone;
   final UserRole role;
@@ -13,6 +14,7 @@ class UserSession {
   final DateTime? createdAt;
 
   const UserSession({
+    this.id,
     required this.name,
     required this.phone,
     required this.role,
@@ -26,6 +28,7 @@ class UserSession {
   bool get isCustomer => role == UserRole.customer;
 
   UserSession copyWith({
+    String? id,
     String? name,
     String? phone,
     UserRole? role,
@@ -35,6 +38,7 @@ class UserSession {
     DateTime? createdAt,
   }) {
     return UserSession(
+      id: id ?? this.id,
       name: name ?? this.name,
       phone: phone ?? this.phone,
       role: role ?? this.role,

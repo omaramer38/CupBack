@@ -1,21 +1,22 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
-/// Interactive tactile micro-interaction wrapper.
-/// Scales down on tap down and springs back on tap up or cancel.
 class PressableScale extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
   final double scaleFactor;
   final Duration duration;
   final HitTestBehavior behavior;
+  final bool enableHaptic;
 
   const PressableScale({
     super.key,
     required this.child,
     this.onTap,
     this.scaleFactor = 0.96,
-    this.duration = const Duration(milliseconds: 120),
+    this.duration = const Duration(milliseconds: 110),
     this.behavior = HitTestBehavior.opaque,
+    this.enableHaptic = true,
   });
 
   @override
@@ -26,36 +27,48 @@ class _PressableScaleState extends State<PressableScale> {
   bool _isPressed = false;
 
   void _onTapDown(TapDownDetails details) {
-    if (widget.onTap != null) {
+    if (widget.onTap != null && !_isPressed) {
       setState(() => _isPressed = true);
     }
   }
 
   void _onTapUp(TapUpDetails details) {
-    if (widget.onTap != null) {
+    if (_isPressed) {
       setState(() => _isPressed = false);
     }
   }
 
   void _onTapCancel() {
-    if (widget.onTap != null) {
+    if (_isPressed) {
       setState(() => _isPressed = false);
     }
+  }
+
+  void _handleTap() {
+    if (widget.onTap == null) return;
+    if (widget.enableHaptic) {
+      HapticFeedback.selectionClick();
+    }
+    widget.onTap!.call();
   }
 
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
       behavior: widget.behavior,
-      onTap: widget.onTap,
       onTapDown: _onTapDown,
       onTapUp: _onTapUp,
       onTapCancel: _onTapCancel,
+      onTap: _handleTap,
       child: AnimatedScale(
         scale: _isPressed ? widget.scaleFactor : 1.0,
         duration: widget.duration,
         curve: _isPressed ? Curves.easeOutCubic : Curves.easeOutBack,
-        child: widget.child,
+        child: AnimatedOpacity(
+          opacity: _isPressed ? 0.92 : 1.0,
+          duration: widget.duration,
+          child: widget.child,
+        ),
       ),
     );
   }

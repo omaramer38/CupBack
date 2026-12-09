@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import '../theme/app_colors.dart';
+
+import '../theme/app_palette.dart';
 import '../state/app_state.dart';
 import '../models/order_model.dart';
 import 'pressable_scale.dart';
@@ -18,15 +19,17 @@ class RatingModal extends StatefulWidget {
     this.onReviewSubmitted,
   });
 
-  static Future<void> show(BuildContext context, OrderModel order, {VoidCallback? onSubmitted}) {
+  static Future<void> show(
+    BuildContext context,
+    OrderModel order, {
+    VoidCallback? onSubmitted,
+  }) {
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => RatingModal(
-        order: order,
-        onReviewSubmitted: onSubmitted,
-      ),
+      builder: (ctx) =>
+          RatingModal(order: order, onReviewSubmitted: onSubmitted),
     );
   }
 
@@ -74,36 +77,95 @@ class _RatingModalState extends State<RatingModal> {
   }
 
   String _getRatingFeedbackText(double rating, bool isArabic) {
-    if (rating >= 5.0) return isArabic ? 'تجربة استثنائية وممتازة! 🌟' : 'Exceptional experience! 🌟';
-    if (rating >= 4.0) return isArabic ? 'تجربة رائعة جداً! 😊' : 'Very good experience! 😊';
-    if (rating >= 3.0) return isArabic ? 'جيد، ولديهم مساحة للتحسين 🙂' : 'Good, some room to improve 🙂';
-    if (rating >= 2.0) return isArabic ? 'أقل من المتوقع 😐' : 'Below expectations 😐';
+    if (rating >= 5.0)
+      return isArabic
+          ? 'تجربة استثنائية وممتازة! 🌟'
+          : 'Exceptional experience! 🌟';
+    if (rating >= 4.0)
+      return isArabic ? 'تجربة رائعة جداً! 😊' : 'Very good experience! 😊';
+    if (rating >= 3.0)
+      return isArabic
+          ? 'جيد، ولديهم مساحة للتحسين 🙂'
+          : 'Good, some room to improve 🙂';
+    if (rating >= 2.0)
+      return isArabic ? 'أقل من المتوقع 😐' : 'Below expectations 😐';
     return isArabic ? 'تجربة غير مرضية 😞' : 'Unsatisfactory 😞';
   }
 
-  void _submitReview(AppState appState) {
+  Future<void> _submitReview(AppState appState) async {
     if (_isSubmitting) return;
+    final isArabic = appState.strings.isArabic;
+
+    if (!appState.isCustomer) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isArabic
+                ? 'سجّل الدخول بحسابك لتتمكن من إضافة تقييم موثق.'
+                : 'Sign in with your account to submit a verified review.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final commentText = _commentController.text.trim();
+    final targetCafeId = widget.order?.cafeId ?? widget.cafeId ?? '';
+    final targetCafeName = widget.order?.cafeName ??
+        widget.cafeName ??
+        (isArabic ? 'الكافيه' : 'Café');
+    final resolvedOrder =
+        widget.order ?? appState.latestReviewableOrderForCafe(targetCafeId);
+    final targetOrderId = resolvedOrder?.id.trim() ?? '';
+
+    if (targetOrderId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            appState.hasCompletedOrderForCafe(targetCafeId)
+                ? (isArabic
+                      ? 'تم تقييم جميع طلباتك المكتملة من هذا الكافيه مسبقاً ✓'
+                      : 'All completed orders at this café have already been reviewed ✓')
+                : (isArabic
+                      ? 'يمكنك التقييم بعد استلام طلب مكتمل واحد على الأقل.'
+                      : 'Complete at least one order first to submit a verified review.'),
+          ),
+        ),
+      );
+      return;
+    }
 
     setState(() => _isSubmitting = true);
 
-    final commentText = _commentController.text.trim().isNotEmpty
-        ? _commentController.text.trim()
-        : 'تجربة ممتازة وقهوة على أعلى مستوى!';
-
-    final targetCafeId = widget.order?.cafeId ?? widget.cafeId ?? '';
-    final targetCafeName = widget.order?.cafeName ?? widget.cafeName ?? 'الكافيه';
-    final targetOrderId = widget.order?.id ?? 'direct_${DateTime.now().millisecond}';
-
-    appState.addCafeReview(
+    final submitted = await appState.addCafeReview(
       cafeId: targetCafeId,
       orderId: targetOrderId,
       rating: _selectedRating,
       comment: commentText,
+      orderCustomerPhone: resolvedOrder?.customerPhone,
       tags: _selectedTags.toList(),
     );
+    if (!mounted) return;
+    setState(() => _isSubmitting = false);
+    if (!submitted) {
+      final serverMsg = appState.lastBackendError;
+      final fallback = isArabic
+          ? 'تعذر حفظ التقييم الآن. يمكنك التقييم بعد إتمام طلب واحد على الأقل.'
+          : 'Could not save review right now. Complete at least one order first.';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            (serverMsg != null && serverMsg.trim().isNotEmpty)
+                ? serverMsg
+                : fallback,
+          ),
+        ),
+      );
+      return;
+    }
 
-    if (widget.order != null) {
-      widget.order!.hasBeenRated = true;
+    if (resolvedOrder != null) {
+      resolvedOrder.hasBeenRated = true;
     }
 
     Navigator.pop(context);
@@ -120,13 +182,18 @@ class _RatingModalState extends State<RatingModal> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'شكراً لمشاركتك! تم إضافة تقييمك لكافيه $targetCafeName بنجاح ⭐',
-                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                isArabic
+                    ? 'شكراً لمشاركتك! تم إضافة تقييمك لكافيه $targetCafeName بنجاح ⭐'
+                    : 'Thank you! Your review for $targetCafeName was submitted ⭐',
+                style: const TextStyle(
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
               ),
             ),
           ],
         ),
-        backgroundColor: AppColors.deepRoast,
+        backgroundColor: context.appPalette.primary,
         duration: const Duration(seconds: 3),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
@@ -144,8 +211,8 @@ class _RatingModalState extends State<RatingModal> {
         bottom: MediaQuery.of(context).viewInsets.bottom,
       ),
       child: Container(
-        decoration: const BoxDecoration(
-          color: Colors.white,
+        decoration: BoxDecoration(
+          color: context.appPalette.surface,
           borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
         ),
         padding: const EdgeInsets.fromLTRB(22, 16, 22, 28),
@@ -158,7 +225,7 @@ class _RatingModalState extends State<RatingModal> {
                 width: 40,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFE5DDD3),
+                  color: context.appPalette.border,
                   borderRadius: BorderRadius.circular(4),
                 ),
               ),
@@ -171,13 +238,13 @@ class _RatingModalState extends State<RatingModal> {
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFFDF6EE),
+                    color: context.appPalette.surfaceAlt,
                     shape: BoxShape.circle,
-                    border: Border.all(color: const Color(0xFFF0E4D5)),
+                    border: Border.all(color: context.appPalette.border),
                   ),
-                  child: const Icon(
+                  child: Icon(
                     Icons.coffee_rounded,
-                    color: AppColors.caramelAccent,
+                    color: context.appPalette.secondary,
                     size: 22,
                   ),
                 ),
@@ -187,18 +254,20 @@ class _RatingModalState extends State<RatingModal> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        isArabic ? 'كيف كانت تجربتك؟ ☕' : 'How was your order? ☕',
-                        style: const TextStyle(
+                        isArabic
+                            ? 'كيف كانت تجربتك؟ ☕'
+                            : 'How was your order? ☕',
+                        style: TextStyle(
                           fontSize: 17,
                           fontWeight: FontWeight.w900,
-                          color: AppColors.deepRoast,
+                          color: context.appPalette.textMain,
                         ),
                       ),
                       Text(
                         '${widget.order?.cafeName ?? widget.cafeName ?? 'الكافيه'}${widget.order != null ? ' • طلب #${widget.order!.id}' : ''}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
-                          color: AppColors.coffeeMuted,
+                          color: context.appPalette.textMuted,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -227,9 +296,13 @@ class _RatingModalState extends State<RatingModal> {
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 5),
                     child: Icon(
-                      isSelected ? Icons.star_rounded : Icons.star_outline_rounded,
+                      isSelected
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
                       size: 38,
-                      color: isSelected ? const Color(0xFFF59E0B) : const Color(0xFFD6CBC0),
+                      color: isSelected
+                          ? const Color(0xFFF59E0B)
+                          : context.appPalette.border,
                     ),
                   ),
                 );
@@ -241,10 +314,10 @@ class _RatingModalState extends State<RatingModal> {
             // Rating description
             Text(
               _getRatingFeedbackText(_selectedRating, isArabic),
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.bold,
-                color: AppColors.caramelAccent,
+                color: context.appPalette.secondary,
               ),
             ),
 
@@ -252,13 +325,13 @@ class _RatingModalState extends State<RatingModal> {
 
             // Quick Tags Selector
             Align(
-              alignment: Alignment.centerRight,
+              alignment: AlignmentDirectional.centerStart,
               child: Text(
                 isArabic ? 'ما أكثر ما نال إعجابك؟' : 'What did you like most?',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.bold,
-                  color: AppColors.deepRoast,
+                  color: context.appPalette.textMain,
                 ),
               ),
             ),
@@ -281,20 +354,31 @@ class _RatingModalState extends State<RatingModal> {
                   },
                   child: AnimatedContainer(
                     duration: const Duration(milliseconds: 180),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
                     decoration: BoxDecoration(
-                      color: isChecked ? AppColors.deepRoast : const Color(0xFFFAF7F2),
+                      color: isChecked
+                          ? context.appPalette.textMain
+                          : context.appPalette.surfaceAlt,
                       borderRadius: BorderRadius.circular(16),
                       border: Border.all(
-                        color: isChecked ? AppColors.deepRoast : const Color(0xFFE8E0D5),
+                        color: isChecked
+                            ? context.appPalette.textMain
+                            : context.appPalette.border,
                       ),
                     ),
                     child: Text(
                       tag,
                       style: TextStyle(
                         fontSize: 11.5,
-                        fontWeight: isChecked ? FontWeight.w800 : FontWeight.w600,
-                        color: isChecked ? Colors.white : AppColors.deepRoast,
+                        fontWeight: isChecked
+                            ? FontWeight.w800
+                            : FontWeight.w600,
+                        color: isChecked
+                            ? Colors.white
+                            : context.appPalette.textMain,
                       ),
                     ),
                   ),
@@ -308,25 +392,34 @@ class _RatingModalState extends State<RatingModal> {
             TextField(
               controller: _commentController,
               maxLines: 2,
-              style: const TextStyle(fontSize: 13, color: AppColors.deepRoast),
+              style: TextStyle(
+                fontSize: 13,
+                color: context.appPalette.textMain,
+              ),
               decoration: InputDecoration(
                 hintText: isArabic
-                    ? 'اكتب تعليقك للكافيه (مثال: القهوة ممتازة وسريعة، شكراً للباريستا)...'
-                    : 'Write your comments for the café...',
-                hintStyle: const TextStyle(fontSize: 12, color: Color(0xFF9E8B7E)),
+                    ? 'التعليق اختياري — اكتب رأيك للكافيه...'
+                    : 'Comment (optional)...',
+                hintStyle: TextStyle(
+                  fontSize: 12,
+                  color: context.appPalette.textMuted,
+                ),
                 filled: true,
-                fillColor: const Color(0xFFFAF8F5),
+                fillColor: context.appPalette.surfaceAlt,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(color: Color(0xFFECE6DD)),
+                  borderSide: BorderSide(color: context.appPalette.border),
                 ),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(color: Color(0xFFECE6DD)),
+                  borderSide: BorderSide(color: context.appPalette.border),
                 ),
                 focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(16),
-                  borderSide: const BorderSide(color: AppColors.caramelAccent, width: 1.5),
+                  borderSide: BorderSide(
+                    color: context.appPalette.secondary,
+                    width: 1.5,
+                  ),
                 ),
               ),
             ),
@@ -342,11 +435,13 @@ class _RatingModalState extends State<RatingModal> {
                 onTap: () => _submitReview(appState),
                 child: Container(
                   decoration: BoxDecoration(
-                    color: AppColors.deepRoast,
+                    color: context.appPalette.primary,
                     borderRadius: BorderRadius.circular(16),
                     boxShadow: [
                       BoxShadow(
-                        color: AppColors.deepRoast.withValues(alpha: 0.25),
+                        color: context.appPalette.textMain.withValues(
+                          alpha: 0.25,
+                        ),
                         blurRadius: 10,
                         offset: const Offset(0, 4),
                       ),
@@ -355,8 +450,8 @@ class _RatingModalState extends State<RatingModal> {
                   alignment: Alignment.center,
                   child: Text(
                     isArabic ? 'إرسال التقييم ⭐' : 'Submit Review ⭐',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: context.appPalette.onPrimary,
                       fontSize: 14.5,
                       fontWeight: FontWeight.w900,
                     ),

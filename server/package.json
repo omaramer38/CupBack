@@ -1,0 +1,44 @@
+{
+  "name": "cupback-backend",
+  "version": "1.0.0",
+  "description": "CupBack Real-Time Multi-Tenant Backend with Node.js & PostgreSQL",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node --env-file=.env index.js",
+    "dev": "node --env-file=.env --watch index.js",
+    "migrate:dev": "prisma migrate dev",
+    "migrate:deploy": "prisma migrate deploy",
+    "migrate:status": "prisma migrate status",
+    "prisma:generate": "prisma generate",
+    "prisma:studio": "prisma studio",
+    "db:seed": "node scripts/migrate-json-to-postgres.js",
+    "db:import-json": "node scripts/migrate-json-to-postgres.js",
+    "db:backfill-catalog": "node scripts/backfill-normalized-catalog.js",
+    "db:setup": "npm run prisma:generate && npm run migrate:deploy && npm run db:import-json",
+    "owner:bootstrap": "node scripts/bootstrap-owner.js",
+    "platform-admin:bootstrap": "node scripts/bootstrap-platform-admin.js",
+    "accounts:seed": "node scripts/seed-accounts.js",
+    "accounts:fresh-test": "node scripts/create-fresh-test-users.js",
+    "worker": "node --env-file=.env jobs/worker.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "cupback",
+    "flutter",
+    "react",
+    "postgresql",
+    "prisma"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@prisma/client": "^5.22.0",
+    "bullmq": "^5.58.5",
+    "firebase-admin": "^14.5.1",
+    "ioredis": "^5.7.0"
+  },
+  "devDependencies": {
+    "prisma": "^5.22.0"
+  }
+}

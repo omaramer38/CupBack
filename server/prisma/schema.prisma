@@ -1,0 +1,1471 @@
+// ============================================================================
+// CupBack Enterprise Database Schema — Prisma ORM
+// Designed for PostgreSQL 16+
+// Fully Normalized (3NF/BCNF) Relational Architecture
+// Currency: Stored in Egyptian Piasters (BigInt) to eliminate floating point errors
+// IDs: UUID v4 (cuid/uuid) for distributed security + BigInt for sequential/append logs
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Durable records used by the current HTTP API while domain APIs are moved
+/// onto the normalized models below. Each menu/order/customer remains its own
+/// PostgreSQL row instead of being rewritten as one cafe-sized JSON document.
+model RuntimeRecord {
+  collection String   @db.VarChar(80)
+  recordId   String   @map("record_id") @db.VarChar(255)
+  payload    Json     @db.JsonB
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@id([collection, recordId])
+  @@index([collection], name: "idx_runtime_records_collection")
+  @@map("runtime_records")
+}
+
+/// Normalized live catalog tables. `legacy_cafe_id` remains the stable public API identifier during migration.
+model CatalogCategory {
+  id            String           @id @default(uuid())
+  cafeId        String           @map("cafe_id")
+  nameAr        String           @map("name_ar") @db.VarChar(100)
+  nameEn        String           @default("") @map("name_en") @db.VarChar(100)
+  normalizedKey String           @map("normalized_key") @db.VarChar(220)
+  displayOrder  Int              @default(0) @map("display_order")
+  products      CatalogProduct[]
+
+  @@unique([cafeId, normalizedKey], name: "uq_catalog_category_cafe_key")
+  @@unique([id, cafeId], name: "uq_catalog_category_id_cafe")
+  @@map("catalog_categories")
+}
+
+model CatalogProduct {
+  id            String                      @id
+  cafeId        String                      @map("cafe_id")
+  categoryId    String                      @map("category_id")
+  nameAr        String                      @map("name_ar") @db.VarChar(150)
+  nameEn        String                      @default("") @map("name_en") @db.VarChar(150)
+  description   String?                     @db.Text
+  imageUrl      String?                     @map("image_url") @db.Text
+  pricePiasters BigInt                      @map("price_piasters")
+  costPiasters  BigInt                      @default(0) @map("cost_piasters")
+  isAvailable   Boolean                     @default(true) @map("is_available")
+  displayOrder  Int                         @default(0) @map("display_order")
+  metadata      Json                        @default("{}") @db.JsonB
+  variants      CatalogVariant[]
+  optionGroups  CatalogProductOptionGroup[]
+  category      CatalogCategory             @relation(fields: [categoryId, cafeId], references: [id, cafeId], onDelete: Restrict)
+
+  @@unique([id, cafeId], name: "uq_catalog_product_id_cafe")
+  @@index([cafeId, categoryId, isAvailable, displayOrder], name: "idx_catalog_product_browse")
+  @@map("catalog_products")
+}
+
+model CatalogVariant {
+  id            String         @id
+  productId     String         @map("product_id")
+  nameAr        String         @map("name_ar") @db.VarChar(100)
+  nameEn        String         @default("") @map("name_en") @db.VarChar(100)
+  pricePiasters BigInt         @map("price_piasters")
+  isDefault     Boolean        @default(false) @map("is_default")
+  displayOrder  Int            @default(0) @map("display_order")
+  product       CatalogProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, displayOrder], name: "idx_catalog_variant_order")
+  @@map("catalog_variants")
+}
+
+model CatalogOptionGroup {
+  id            String                      @id
+  cafeId        String                      @map("cafe_id")
+  kind          String                      @db.VarChar(24)
+  nameAr        String                      @map("name_ar") @db.VarChar(100)
+  nameEn        String                      @default("") @map("name_en") @db.VarChar(100)
+  isRequired    Boolean                     @default(false) @map("is_required")
+  minSelections Int                         @default(0) @map("min_selections")
+  maxSelections Int                         @default(1) @map("max_selections")
+  options       CatalogOption[]
+  productLinks  CatalogProductOptionGroup[]
+
+  @@index([cafeId, kind], name: "idx_catalog_option_group_cafe_kind")
+  @@map("catalog_option_groups")
+}
+
+model CatalogOption {
+  id            String             @id
+  groupId       String             @map("group_id")
+  nameAr        String             @map("name_ar") @db.VarChar(100)
+  nameEn        String             @default("") @map("name_en") @db.VarChar(100)
+  pricePiasters BigInt             @default(0) @map("price_piasters")
+  displayOrder  Int                @default(0) @map("display_order")
+  group         CatalogOptionGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([groupId, displayOrder], name: "idx_catalog_option_order")
+  @@map("catalog_options")
+}
+
+model CatalogProductOptionGroup {
+  productId    String             @map("product_id")
+  groupId      String             @map("group_id")
+  displayOrder Int                @default(0) @map("display_order")
+  product      CatalogProduct     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  group        CatalogOptionGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@id([productId, groupId])
+  @@map("catalog_product_option_groups")
+}
+
+model CafeAppearance {
+  cafeId    String   @id @map("cafe_id")
+  config    Json     @db.JsonB
+  revision  Int      @default(1)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("cafe_appearance")
+}
+
+model CafeLoyaltyProgram {
+  id             String   @id
+  cafeId         String
+  title          String
+  titleEn        String   @default("") @map("titleEn")
+  description    String   @default("")
+  descriptionEn  String   @default("") @map("descriptionEn")
+  requiredOrders Int      @default(6) @map("requiredOrders")
+  rewardType     String   @default("free_item") @map("rewardType")
+  rewardValue    Float    @default(0) @map("rewardValue")
+  maxRewardCap   Float    @default(0) @map("maxRewardCap")
+  scope          String   @default("entireMenu")
+  targetCategory String   @default("") @map("targetCategory")
+  targetProduct  String   @default("") @map("targetProduct")
+  minSpend       Float    @default(0) @map("minSpend")
+  status         String   @default("active")
+  isPrimary      Boolean  @default(false) @map("isPrimary")
+  createdAt      DateTime @default(now()) @map("createdAt") @db.Timestamptz
+  updatedAt      DateTime @default(now()) @map("updatedAt") @db.Timestamptz
+  cafe           Cafe     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@index([cafeId, isPrimary(sort: Desc), createdAt(sort: Desc)], name: "idx_cafe_loyalty_cafe")
+  @@map("cafe_loyalty_programs")
+}
+
+model CafeOwnerSettings {
+  cafeId    String   @id @map("cafe_id")
+  settings  Json     @default("{}") @db.JsonB
+  updatedBy String   @map("updated_by")
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz
+  cafe      Cafe     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@map("cafe_owner_settings")
+}
+
+model CafeOffer {
+  id             String   @id
+  cafeId         String
+  code           String
+  title          String
+  description    String?
+  discountType   String   @default("percentage")
+  discountValue Float
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now()) @db.Timestamp(3)
+  titleEn        String   @default("")
+  descriptionEn  String   @default("")
+  minOrder       Float    @default(0)
+  maxCap         Float    @default(0)
+  validFrom      String   @default("")
+  validUntil     String   @default("")
+  maxPerUser     Int      @default(1)
+  maxUses        Int?     @map("max_uses")
+  conflictPolicy String   @default("best_offer")
+  status         String   @default("active")
+  channel        String   @default("تطبيق + QR")
+  cafe           Cafe     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@index([cafeId, isActive, createdAt(sort: Desc)], name: "idx_cafe_offers_cafe_active")
+  @@map("cafe_offers")
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  seq         BigInt    @default(autoincrement())
+  eventType   String    @map("event_type") @db.VarChar(80)
+  aggregateId String    @map("aggregate_id") @db.VarChar(255)
+  priority    Int       @default(10)
+  payload     Json      @db.JsonB
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now()) @map("available_at") @db.Timestamptz(6)
+  lockedAt    DateTime? @map("locked_at") @db.Timestamptz(6)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([seq], name: "uq_outbox_events_seq")
+  @@index([publishedAt, availableAt, priority, createdAt], name: "idx_outbox_dispatch")
+  @@index([createdAt, seq], name: "idx_outbox_replay_window")
+  @@map("outbox_events")
+}
+
+model CafeOrderRecord {
+  id               String          @id
+  cafeId           String          @map("cafe_id")
+  idempotencyKey   String?         @map("idempotency_key") @db.VarChar(100)
+  customerName     String          @map("customer_name") @db.VarChar(120)
+  customerPhone    String          @default("") @map("customer_phone") @db.VarChar(20)
+  customerNotes    String          @default("") @map("customer_notes") @db.VarChar(1000)
+  state            String          @db.VarChar(30)
+  status           String          @db.VarChar(80)
+  orderType        String          @map("order_type") @db.VarChar(40)
+  paymentMethod    String          @map("payment_method") @db.VarChar(40)
+  subtotalPiasters BigInt          @map("subtotal_piasters")
+  totalPiasters    BigInt          @map("total_piasters")
+  createdAt        DateTime        @map("created_at") @db.Timestamptz(6)
+  metadata         Json            @db.JsonB
+  items            CafeOrderLine[]
+
+  @@unique([cafeId, idempotencyKey], name: "uq_cafe_order_idempotency")
+  @@index([cafeId, state, createdAt], name: "idx_cafe_order_queue")
+  @@map("cafe_order_records")
+}
+
+model CafeOrderLine {
+  id                String                @id
+  orderId           String                @map("order_id")
+  productId         String?               @map("product_id")
+  productLegacyId   String?               @map("product_legacy_id") @db.VarChar(120)
+  productName       String                @map("product_name") @db.VarChar(150)
+  quantity          Int
+  unitPricePiasters BigInt                @map("unit_price_piasters")
+  lineTotalPiasters BigInt                @map("line_total_piasters")
+  selectedSize      String?               @map("selected_size") @db.VarChar(100)
+  notes             String?               @db.VarChar(300)
+  displayOrder      Int                   @map("display_order")
+  metadata          Json                  @db.JsonB
+  order             CafeOrderRecord       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  options           CafeOrderLineOption[]
+
+  @@index([orderId, displayOrder], name: "idx_cafe_order_line_order")
+  @@map("cafe_order_lines")
+}
+
+model CafeOrderLineOption {
+  id           String        @id
+  orderLineId  String        @map("order_line_id")
+  kind         String        @db.VarChar(24)
+  optionName   String        @map("option_name") @db.VarChar(100)
+  displayOrder Int           @map("display_order")
+  line         CafeOrderLine @relation(fields: [orderLineId], references: [id], onDelete: Cascade)
+
+  @@index([orderLineId], name: "idx_cafe_order_line_option")
+  @@map("cafe_order_line_options")
+}
+
+/// Credentials for cafe owner and manager API access.
+model CafeOwnerAccount {
+  id           String   @id @default(uuid())
+  phone        String   @unique @db.VarChar(20)
+  displayName  String   @map("display_name") @db.VarChar(150)
+  cafeId       String   @map("cafe_id") @db.VarChar(80)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  role         String   @default("cafe_owner") @db.VarChar(30)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([cafeId, isActive], name: "idx_cafe_owner_accounts_cafe_active")
+  @@map("cafe_owner_accounts")
+}
+
+model PlatformAdminAccount {
+  id           String   @id @default(uuid())
+  email        String   @unique @db.VarChar(254)
+  displayName  String   @map("display_name") @db.VarChar(150)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("platform_admin_accounts")
+}
+
+// ============================================================================
+// 1. GEOGRAPHIC & IDENTITY CORE (المناطق، المستخدمين، الصلاحيات RBAC)
+// ============================================================================
+
+/// المناطق الجغرافية المعتمدة من سوبر أدمن المنصة لحصر نطاق الخدمة
+model Area {
+  id           String    @id @default(uuid())
+  nameAr       String    @map("name_ar") @db.VarChar(100)
+  nameEn       String    @map("name_en") @db.VarChar(100)
+  cityNameAr   String    @default("كفر الشيخ") @map("city_name_ar") @db.VarChar(100)
+  cityNameEn   String    @default("Kafr El-Sheikh") @map("city_name_en") @db.VarChar(100)
+  isActive     Boolean   @default(true) @map("is_active")
+  displayOrder Int       @default(0) @map("display_order")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  users User[]
+  cafes Cafe[]
+
+  @@index([isActive, displayOrder], name: "idx_areas_active_order")
+  @@map("areas")
+}
+
+/// سجل المستخدمين الموحد (عملاء، طاقم عمل الكافيهات، والمسؤولين)
+model User {
+  id              String    @id @default(uuid())
+  fullName        String    @map("full_name") @db.VarChar(150)
+  phoneNumber     String    @unique @map("phone_number") @db.VarChar(20)
+  email           String?   @unique @db.VarChar(255)
+  passwordHash    String    @map("password_hash") @db.VarChar(255)
+  currentAreaId   String?   @map("current_area_id")
+  status          String    @default("active") @db.VarChar(20) // active, suspended, deactivated
+  preferredLocale String    @default("ar") @map("preferred_locale") @db.VarChar(5)
+  fcmDeviceToken  String?   @map("fcm_device_token") @db.Text
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  currentArea            Area?                     @relation(fields: [currentAreaId], references: [id], onDelete: SetNull)
+  staffAssignments       CafeStaff[]
+  userRoles              ModelHasRole[]
+  cart                   Cart?
+  orderStatusUpdates     OrderStatusHistory[]      @relation("StatusActor")
+  initiatedRefunds       Refund[]                  @relation("RefundInitiator")
+  cafeCustomerProfiles   CafeCustomer[]
+  blocksIssued           CafeCustomerBlock[]       @relation("BlockIssuer")
+  blocksReceived         CafeCustomerBlock[]       @relation("BlockedCustomer")
+  blocksUnblocked        CafeCustomerBlock[]       @relation("BlockUnblocker")
+  blocksOverridden       CafeCustomerBlock[]       @relation("BlockAdminOverride")
+  rewardProgress         CustomerRewardProgress[]
+  rewardRedemptions      RewardRedemption[]
+  targetPromotions       PromotionTargetCustomer[]
+  promotionRedemptions   PromotionRedemption[]
+  auditLogs              AuditLog[]
+
+  @@index([currentAreaId], name: "idx_users_area")
+  @@map("users")
+}
+
+model CustomerAccount {
+  id              String    @id @default(uuid())
+  fullName        String    @map("full_name") @db.VarChar(150)
+  phoneNumber     String    @unique @map("phone_number") @db.VarChar(20)
+  phoneVerifiedAt DateTime? @map("phone_verified_at") @db.Timestamptz
+  status          String    @default("active") @db.VarChar(20)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz
+
+  otpChallenges CustomerOtpChallenge[]
+  sessions      CustomerSession[]
+  pushDevices   CustomerPushDevice[]
+  marketingState CustomerMarketingState?
+  marketingPreference CustomerMarketingPreference?
+  marketingPreferenceHistory CustomerMarketingPreferenceHistory[]
+  cafeMarketingPreferences CustomerCafeMarketingPreference[]
+  marketingRecipients CampaignRecipient[]
+  marketingExposures MarketingExposure[]
+
+  @@map("customer_accounts")
+}
+
+model CustomerMarketingState {
+  customerId String @id @map("customer_id")
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_marketing_state")
+}
+
+model CustomerMarketingPreference {
+  customerId String @id @map("customer_id")
+  marketingConsent Boolean @default(false) @map("marketing_consent")
+  disclosureVersion String? @map("disclosure_version") @db.VarChar(80)
+  consentSource String? @map("consent_source") @db.VarChar(40)
+  consentedAt DateTime? @map("consented_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@map("customer_marketing_preferences")
+}
+
+model CustomerMarketingPreferenceHistory {
+  id String @id @default(uuid())
+  customerId String @map("customer_id")
+  marketingConsent Boolean @map("marketing_consent")
+  disclosureVersion String? @map("disclosure_version") @db.VarChar(80)
+  consentSource String? @map("consent_source") @db.VarChar(40)
+  changedAt DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  @@index([customerId, changedAt(sort: Desc)], name: "idx_marketing_consent_history_customer")
+  @@map("customer_marketing_preference_history")
+}
+
+model CustomerCafeMarketingPreference {
+  customerId String @map("customer_id")
+  cafeId String @map("cafe_id")
+  muted Boolean @default(false)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  cafe Cafe @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@id([customerId, cafeId])
+  @@index([cafeId, muted], name: "idx_marketing_cafe_mute")
+  @@map("customer_cafe_marketing_preferences")
+}
+
+model MarketingPolicy {
+  id String @id @default("global") @db.VarChar(20)
+  timezone String @default("Africa/Cairo") @db.VarChar(50)
+  pushDailyLimit Int @default(4) @map("push_daily_limit")
+  cafeDailyPushLimit Int @default(1000) @map("cafe_daily_push_limit")
+  minGapHours Int @default(4) @map("min_gap_hours")
+  cafeCooldownHours Int @default(240) @map("cafe_cooldown_hours")
+  cohortWindowsPerDay Int @default(4) @map("cohort_windows_per_day")
+  inAppCooldownHours Int @default(24) @map("in_app_cooldown_hours")
+  nearbyRadiusMeters Int @default(200) @map("nearby_radius_meters")
+  enabled Boolean @default(true)
+  version Int @default(1)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("marketing_policy")
+}
+
+model MarketingCampaign {
+  id String @id @default(uuid())
+  cafeId String? @map("cafe_id")
+  offerId String? @map("offer_id")
+  kind String @default("scheduled_offer") @db.VarChar(30)
+  status String @default("draft") @db.VarChar(30)
+  version Int @default(1)
+  title String @db.VarChar(160)
+  body String @db.VarChar(1000)
+  titleEn String? @map("title_en") @db.VarChar(160)
+  bodyEn String? @map("body_en") @db.VarChar(1000)
+  audience Json @default("{}") @db.JsonB
+  scheduledAt DateTime? @map("scheduled_at") @db.Timestamptz(6)
+  windowStart DateTime? @map("window_start") @db.Timestamptz(6)
+  expiresAt DateTime? @map("expires_at") @db.Timestamptz(6)
+  priority Int @default(100)
+  approvedBy String? @map("approved_by")
+  approvedAt DateTime? @map("approved_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  cafe Cafe? @relation(fields: [cafeId], references: [id], onDelete: Restrict)
+  recipients CampaignRecipient[]
+  exposures MarketingExposure[]
+  history CampaignStateHistory[]
+
+  @@index([status, scheduledAt], name: "idx_marketing_campaign_schedule")
+  @@index([cafeId, status], name: "idx_marketing_campaign_cafe_status")
+  @@map("marketing_campaigns")
+}
+
+model CampaignStateHistory {
+  id String @id @default(uuid())
+  campaignId String @map("campaign_id")
+  actorId String? @map("actor_id")
+  action String @db.VarChar(40)
+  reason String? @db.Text
+  campaignVersion Int @map("campaign_version")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  campaign MarketingCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@index([campaignId, createdAt(sort: Desc)], name: "idx_campaign_history_campaign")
+  @@map("campaign_state_history")
+}
+
+model CampaignRecipient {
+  id String @id @default(uuid())
+  campaignId String @map("campaign_id")
+  customerId String @map("customer_id")
+  cohortWindowId String @map("cohort_window_id")
+  planVersion Int @map("plan_version")
+  plannedSendAt DateTime? @map("planned_send_at") @db.Timestamptz(6)
+  status String @default("proposed") @db.VarChar(20) // proposed, queued, reserved, sending, ..., superseded
+  reasonCode String? @map("reason_code") @db.VarChar(64)
+  reservedAt DateTime? @map("reserved_at") @db.Timestamptz(6)
+  attemptCount Int @default(0) @map("attempt_count")
+  lastAttemptAt DateTime? @map("last_attempt_at") @db.Timestamptz(6)
+  lastErrorCode String? @map("last_error_code") @db.VarChar(120)
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(6)
+  openedAt DateTime? @map("opened_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  campaign MarketingCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  attempts DeliveryAttempt[]
+
+  // Active-only partial unique indexes are defined in migration SQL; Prisma cannot model their predicate.
+  @@index([campaignId, status, plannedSendAt], name: "idx_recipient_campaign_status_schedule")
+  @@index([customerId, status], name: "idx_recipient_customer_status")
+  @@map("campaign_recipients")
+}
+
+model MarketingExposure {
+  id String @id @default(uuid())
+  customerId String @map("customer_id")
+  cafeId String? @map("cafe_id")
+  campaignId String? @map("campaign_id")
+  channel String @db.VarChar(12)
+  sentAt DateTime? @map("sent_at") @db.Timestamptz(6)
+  servedAt DateTime? @map("served_at") @db.Timestamptz(6)
+  outcome String @db.VarChar(24)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  cafe Cafe? @relation(fields: [cafeId], references: [id], onDelete: Restrict)
+  campaign MarketingCampaign? @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@index([customerId, sentAt(sort: Desc)], name: "idx_exposure_customer_sent")
+  @@index([customerId, cafeId, sentAt(sort: Desc)], name: "idx_exposure_customer_cafe_sent")
+  @@index([customerId, cafeId, servedAt(sort: Desc)], name: "idx_exposure_customer_cafe_served")
+  @@map("marketing_exposures")
+}
+
+model DeliveryAttempt {
+  id String @id @default(uuid())
+  recipientId String @map("recipient_id")
+  deviceId String @map("device_id") @db.VarChar(128)
+  providerStatus String @map("provider_status") @db.VarChar(24)
+  errorCode String? @map("error_code") @db.VarChar(120)
+  providerMessageId String? @map("provider_message_id") @db.VarChar(160)
+  attemptedAt DateTime @default(now()) @map("attempted_at") @db.Timestamptz(6)
+  recipient CampaignRecipient @relation(fields: [recipientId], references: [id], onDelete: Restrict)
+
+  @@index([recipientId, attemptedAt(sort: Desc)], name: "idx_delivery_attempt_recipient")
+  @@map("delivery_attempts")
+}
+
+model CustomerOtpChallenge {
+  id                String    @id @db.VarChar(64)
+  phoneNumber       String    @map("phone_number") @db.VarChar(20)
+  purpose           String    @db.VarChar(24)
+  customerId        String?   @map("customer_id")
+  fullName          String    @default("") @map("full_name") @db.VarChar(150)
+  codeHash          String    @map("code_hash") @db.VarChar(64)
+  requestIpHash     String    @map("request_ip_hash") @db.Char(64)
+  phoneHash         String    @map("phone_hash") @db.Char(64)
+  accountHash       String    @map("account_hash") @db.Char(64)
+  status            String    @default("pending") @db.VarChar(20)
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(5) @map("max_attempts")
+  providerMessageId String?   @map("provider_message_id") @db.VarChar(160)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz
+  sentAt            DateTime? @map("sent_at") @db.Timestamptz
+  consumedAt        DateTime? @map("consumed_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  customer CustomerAccount? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([phoneNumber, purpose, createdAt], name: "idx_customer_otp_phone_purpose_created")
+  @@index([customerId, purpose, createdAt], name: "idx_customer_otp_customer_purpose_created")
+  @@index([expiresAt], name: "idx_customer_otp_expires_at")
+  @@map("customer_otp_challenges")
+}
+
+model CustomerAuthRateLimit {
+  scope           String   @db.VarChar(40)
+  keyHash         String   @map("key_hash") @db.Char(64)
+  requestCount    Int      @default(0) @map("request_count")
+  windowStartedAt DateTime @map("window_started_at") @db.Timestamptz
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@id([scope, keyHash])
+  @@index([updatedAt], name: "idx_customer_auth_rate_limit_updated")
+  @@map("customer_auth_rate_limits")
+}
+
+model CustomerSession {
+  id         String    @id @default(uuid())
+  customerId String    @map("customer_id")
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  customer CustomerAccount @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, revokedAt], name: "idx_customer_sessions_customer_active")
+  @@index([expiresAt], name: "idx_customer_sessions_expires")
+  @@map("customer_sessions")
+}
+
+model CustomerPushDevice {
+  deviceId      String           @id @map("device_id") @db.VarChar(128)
+  customerId    String?          @map("customer_id")
+  customerPhone String           @map("customer_phone") @db.VarChar(20)
+  pushToken     String           @unique(map: "uq_customer_push_token") @map("push_token") @db.Text
+  platform      String           @default("android") @db.VarChar(20)
+  enabled       Boolean          @default(true)
+  lastSeenAt    DateTime         @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  customer      CustomerAccount? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, enabled], name: "idx_customer_push_customer_enabled")
+  @@map("customer_push_devices")
+}
+
+/// الأدوار في النظام (Spatie RBAC Pattern)
+model Role {
+  id        BigInt   @id @default(autoincrement())
+  name      String   @db.VarChar(50) // super_admin, cafe_owner, cafe_manager, cafe_staff, customer
+  guardName String   @default("api") @map("guard_name") @db.VarChar(50)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  rolePermissions RoleHasPermission[]
+  userAssignments ModelHasRole[]
+
+  @@unique([name, guardName], name: "uq_roles_name_guard")
+  @@map("roles")
+}
+
+/// الصلاحيات الجزئية الدقيقة
+model Permission {
+  id        BigInt   @id @default(autoincrement())
+  name      String   @db.VarChar(100)
+  guardName String   @default("api") @map("guard_name") @db.VarChar(50)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  rolePermissions      RoleHasPermission[]
+  staffPermissions     CafeStaffPermission[]
+
+  @@unique([name, guardName], name: "uq_permissions_name_guard")
+  @@map("permissions")
+}
+
+/// ربط الأدوار بالمستخدمين
+model ModelHasRole {
+  roleId    BigInt @map("role_id")
+  modelType String @default("App\\Models\\User") @map("model_type") @db.VarChar(255)
+  modelId   String @map("model_id")
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, modelId, modelType])
+  @@map("model_has_roles")
+}
+
+/// ربط الأدوار بالصلاحيات
+model RoleHasPermission {
+  permissionId BigInt @map("permission_id")
+  roleId       BigInt @map("role_id")
+
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([permissionId, roleId])
+  @@map("role_has_permissions")
+}
+
+// ============================================================================
+// 2. CAFÉ MERCHANT & OPERATIONS (المقهى، الفروع، طاقم العمل، الرواتب)
+// ============================================================================
+
+/// الكيان التجاري للمقهى (Tenant الرئيسي)
+model Cafe {
+  id             String    @id @default(uuid())
+  nameAr         String    @map("name_ar") @db.VarChar(150)
+  nameEn         String    @map("name_en") @db.VarChar(150)
+  slug           String    @unique @db.VarChar(180)
+  areaId         String    @map("area_id")
+  descriptionAr  String?   @map("description_ar") @db.Text
+  descriptionEn  String?   @map("description_en") @db.Text
+  logoUrl        String?   @map("logo_url") @db.Text
+  bannerUrl      String?   @map("banner_url") @db.Text
+  phoneNumber    String    @map("phone_number") @db.VarChar(20)
+  status         String    @default("pending_approval") @db.VarChar(20) // pending_approval, active, suspended, rejected
+  isOpenManually Boolean   @default(true) @map("is_open_manually")
+  statusNote     String?   @map("status_note") @db.Text
+  brandColorHex  String    @default("#6D4C41") @map("brand_color_hex") @db.VarChar(10)
+  brandFont      String    @default("Tajawal") @map("brand_font") @db.VarChar(50)
+  timezone       String    @default("Africa/Cairo") @db.VarChar(50)
+  latitude       Decimal?  @db.Decimal(9, 6)
+  longitude      Decimal?  @db.Decimal(9, 6)
+  nearbyRadiusMeters Int?  @map("nearby_radius_meters")
+  commissionRate Decimal   @default(0.00) @map("commission_rate") @db.Decimal(5, 2)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt      DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  area                 Area                  @relation(fields: [areaId], references: [id], onDelete: Restrict)
+  branches             CafeBranch[]
+  operatingHours       CafeOperatingHour[]
+  staffMembers         CafeStaff[]
+  staffInvitations     StaffInvitation[]
+  categories           Category[]
+  products             Product[]
+  modifierGroups       ModifierGroup[]
+  carts                Cart[]
+  orders               Order[]
+  offers               CafeOffer[]
+  loyaltyPrograms      CafeLoyaltyProgram[]
+  ownerSettings        CafeOwnerSettings?
+  cafeCustomers        CafeCustomer[]
+  customerBlocks       CafeCustomerBlock[]
+  platformBanners      PlatformBanner[]
+  rewardPrograms       RewardProgram[]
+  rewardRedemptions    RewardRedemption[]
+  promotions           Promotion[]
+  promotionRedemptions PromotionRedemption[]
+  auditLogs            AuditLog[]
+  customerMarketingPreferences CustomerCafeMarketingPreference[]
+  marketingCampaigns MarketingCampaign[]
+  marketingExposures MarketingExposure[]
+
+  @@index([areaId, status], name: "idx_cafes_area_status")
+  @@map("cafes")
+}
+
+/// فروع المقهى (جاهزة للتوسع المستقبلي)
+model CafeBranch {
+  id          String   @id @default(uuid())
+  cafeId      String   @map("cafe_id")
+  nameAr      String   @default("الفرع الرئيسي") @map("name_ar") @db.VarChar(150)
+  nameEn      String   @default("Main Branch") @map("name_en") @db.VarChar(150)
+  addressText String   @map("address_text") @db.Text
+  isPrimary   Boolean  @default(true) @map("is_primary")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe   Cafe    @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@index([cafeId], name: "idx_cafe_branches_cafe")
+  @@map("cafe_branches")
+}
+
+/// مواعيد العمل الأسبوعية مع دعم الورديات التي تتجاوز منتصف الليل
+model CafeOperatingHour {
+  id          BigInt   @id @default(autoincrement())
+  cafeId      String   @map("cafe_id")
+  dayOfWeek   Int      @map("day_of_week") // 0=Sunday, 6=Saturday
+  openingTime String   @map("opening_time") @db.VarChar(8) // "08:00:00"
+  closingTime String   @map("closing_time") @db.VarChar(8) // "23:59:59"
+  isClosed    Boolean  @default(false) @map("is_closed")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe Cafe @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@unique([cafeId, dayOfWeek], name: "uq_cafe_operating_day")
+  @@map("cafe_operating_hours")
+}
+
+/// طاقم عمل المقهى وعضوياتهم الوظيفية
+model CafeStaff {
+  id              String    @id @default(uuid())
+  cafeId          String    @map("cafe_id")
+  userId          String    @map("user_id")
+  roleKey         String    @default("barista") @map("role_key") @db.VarChar(30) // owner, cafe_manager, barista, cashier, custom
+  roleTitle       String    @default("staff") @map("role_title") @db.VarChar(80)
+  roleTitleEn     String    @default("Staff") @map("role_title_en") @db.VarChar(80)
+  displayNameEn   String?   @map("display_name_en") @db.VarChar(150)
+  status          String    @default("active") @db.VarChar(20) // active, invited, suspended
+  isActive        Boolean   @default(true) @map("is_active")
+  joinedAt        DateTime  @default(now()) @map("joined_at") @db.Timestamptz
+  lastActivityAt  DateTime? @map("last_activity_at") @db.Timestamptz
+  invitedByUserId String?   @map("invited_by_user_id")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  cafe        Cafe                  @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  user        User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permissions CafeStaffPermission[]
+  invitations StaffInvitation[]
+
+  @@unique([cafeId, userId], name: "uq_cafe_staff_user")
+  @@index([cafeId, status, createdAt(sort: Desc)], name: "idx_cafe_staff_cafe_status")
+  @@map("cafe_staff")
+}
+
+/// صلاحيات الموظف الجزئية المعزولة لكل مقهى (3NF Many-to-Many)
+model CafeStaffPermission {
+  staffId         String   @map("staff_id")
+  permissionId    BigInt   @map("permission_id")
+  grantedByUserId String?  @map("granted_by_user_id")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  // Relationships
+  staff      CafeStaff  @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([staffId, permissionId])
+  @@index([permissionId], name: "idx_cafe_staff_perms_perm")
+  @@map("cafe_staff_permissions")
+}
+
+/// دعوات انضمام الموظفين بروابط مشفرة ومحدودة الصلاحية
+model StaffInvitation {
+  id              String    @id @default(uuid())
+  cafeId          String    @map("cafe_id")
+  staffId         String    @map("staff_id")
+  phoneNumber     String    @map("phone_number") @db.VarChar(20)
+  tokenHash       String    @unique @map("token_hash") @db.VarChar(128)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz
+  acceptedAt      DateTime? @map("accepted_at") @db.Timestamptz
+  invitedByUserId String?   @map("invited_by_user_id")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  // Relationships
+  cafe  Cafe      @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  staff CafeStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@index([cafeId, staffId], name: "idx_staff_invitations_cafe_staff")
+  @@index([expiresAt], name: "idx_staff_invitations_expires")
+  @@map("staff_invitations")
+}
+
+// ============================================================================
+// 3. PRODUCT CATALOG, VARIANTS & MODIFIERS (المنيو، الأحجام، الإضافات، والتوفر 86)
+// ============================================================================
+
+/// تصنيفات المنيو الخاصة بكل مقهى
+model Category {
+  id           String    @id @default(uuid())
+  cafeId       String    @map("cafe_id")
+  nameAr       String    @map("name_ar") @db.VarChar(100)
+  nameEn       String    @map("name_en") @db.VarChar(100)
+  displayOrder Int       @default(0) @map("display_order")
+  isActive     Boolean   @default(true) @map("is_active")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  cafe     Cafe      @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@index([cafeId, isActive, displayOrder], name: "idx_categories_cafe_order")
+  @@map("categories")
+}
+
+/// المنتجات الأساسية مع حالة التوفر الفوري (كود 86)
+model Product {
+  id            String    @id @default(uuid())
+  cafeId        String    @map("cafe_id")
+  categoryId    String    @map("category_id")
+  nameAr        String    @map("name_ar") @db.VarChar(150)
+  nameEn        String    @map("name_en") @db.VarChar(150)
+  descriptionAr String?   @map("description_ar") @db.Text
+  descriptionEn String?   @map("description_en") @db.Text
+  imageUrl      String?   @map("image_url") @db.Text
+  isAvailable   Boolean   @default(true) @map("is_available") // نفد مؤقتاً (86)
+  displayOrder  Int       @default(0) @map("display_order")
+  calories      Int?      @default(150)
+  prepTimeText  String?   @default("5-7 دقائق") @map("prep_time_text") @db.VarChar(50)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz
+
+  // Relationships
+  cafe          Cafe                   @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  category      Category               @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  variants      ProductVariant[]
+  modifierLinks ProductModifierGroup[]
+  cartItems     CartItem[]
+
+  @@index([cafeId, categoryId, isAvailable], name: "idx_products_cafe_category")
+  @@map("products")
+}
+
+/// الأحجام والخيارات الأساسية للمنتج وأسعارها بالقرش
+model ProductVariant {
+  id            String   @id @default(uuid())
+  productId     String   @map("product_id")
+  nameAr        String   @map("name_ar") @db.VarChar(100) // صغير، وسط، كبير
+  nameEn        String   @map("name_en") @db.VarChar(100) // Small, Medium, Large
+  pricePiasters BigInt   @map("price_piasters") // بالقرش المصري
+  isDefault     Boolean  @default(false) @map("is_default")
+  isAvailable   Boolean  @default(true) @map("is_available")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  product    Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  cartItems  CartItem[]
+
+  @@index([productId, isAvailable], name: "idx_variants_product")
+  @@map("product_variants")
+}
+
+/// مجموعات خيارات التخصيص والإضافات وقواعد الاختيار
+model ModifierGroup {
+  id            String   @id @default(uuid())
+  cafeId        String   @map("cafe_id")
+  nameAr        String   @map("name_ar") @db.VarChar(100) // نوع الحليب، درجة السكر
+  nameEn        String   @map("name_en") @db.VarChar(100) // Milk Type, Sugar Level
+  isRequired    Boolean  @default(false) @map("is_required")
+  minSelections Int      @default(0) @map("min_selections")
+  maxSelections Int      @default(1) @map("max_selections")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe         Cafe                   @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  modifiers    Modifier[]
+  productLinks ProductModifierGroup[]
+
+  @@index([cafeId], name: "idx_modifier_groups_cafe")
+  @@map("modifier_groups")
+}
+
+/// خيارات الإضافات الفردية وفارق السعر بالقرش
+model Modifier {
+  id                      String   @id @default(uuid())
+  modifierGroupId         String   @map("modifier_group_id")
+  nameAr                  String   @map("name_ar") @db.VarChar(100) // حليب شوفان، شوت إضافي
+  nameEn                  String   @map("name_en") @db.VarChar(100) // Oat Milk, Extra Shot
+  priceAdjustmentPiasters BigInt   @default(0) @map("price_adjustment_piasters")
+  isAvailable             Boolean  @default(true) @map("is_available")
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  group          ModifierGroup       @relation(fields: [modifierGroupId], references: [id], onDelete: Cascade)
+  cartModifiers  CartItemModifier[]
+
+  @@index([modifierGroupId, isAvailable], name: "idx_modifiers_group")
+  @@map("modifiers")
+}
+
+/// جدول ربط المنتجات بمجموعات الإضافات (Many-to-Many Pivot)
+model ProductModifierGroup {
+  productId       String @map("product_id")
+  modifierGroupId String @map("modifier_group_id")
+  displayOrder    Int    @default(0) @map("display_order")
+
+  product Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  group   ModifierGroup @relation(fields: [modifierGroupId], references: [id], onDelete: Cascade)
+
+  @@id([productId, modifierGroupId])
+  @@map("product_modifier_group")
+}
+
+// ============================================================================
+// 4. CARTS & SHOPPING SESSIONS (سلة التسوق والجلسات)
+// ============================================================================
+
+/// سلة التسوق النشطة للعميل (سلة واحدة لكل عميل ولكافيه واحد فقط)
+model Cart {
+  id        String   @id @default(uuid())
+  userId    String   @unique @map("user_id")
+  cafeId    String   @map("cafe_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cafe  Cafe       @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  items CartItem[]
+
+  @@map("carts")
+}
+
+/// بنود سلة التسوق
+model CartItem {
+  id               String   @id @default(uuid())
+  cartId           String   @map("cart_id")
+  productId        String   @map("product_id")
+  productVariantId String   @map("product_variant_id")
+  quantity         Int      @default(1)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cart      Cart               @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product   Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant   ProductVariant     @relation(fields: [productVariantId], references: [id], onDelete: Cascade)
+  modifiers CartItemModifier[]
+
+  @@map("cart_items")
+}
+
+/// إضافات كل بند في سلة التسوق
+model CartItemModifier {
+  id         BigInt @id @default(autoincrement())
+  cartItemId String @map("cart_item_id")
+  modifierId String @map("modifier_id")
+
+  // Relationships
+  cartItem CartItem @relation(fields: [cartItemId], references: [id], onDelete: Cascade)
+  modifier Modifier @relation(fields: [modifierId], references: [id], onDelete: Cascade)
+
+  @@map("cart_item_modifiers")
+}
+
+// ============================================================================
+// 5. ORDERS, ITEMS & IMMUTABLE SNAPSHOTS (دورة حياة الطلبات والفواتير المحمية)
+// ============================================================================
+
+/// الكيان المحوري للطلبات وحالتها ومبالغها
+model Order {
+  id             String   @id
+  cafeId         String
+  customerName   String
+  customerPhone  String?
+  customerNotes  String?
+  total          Float
+  subtotal       Float
+  discount       Float    @default(0)
+  offerId        String   @default("")
+  offerCode      String   @default("")
+  idempotencyKey String?
+  orderType      String   @default("pickup")
+  paymentMethod  String   @default("cash")
+  status         String   @default("pending")
+  createdAt      DateTime @default(now()) @db.Timestamp(3)
+  updatedAt      DateTime @default(now()) @db.Timestamp(3)
+
+  // Relationships
+  cafe                 Cafe                  @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  items                OrderItem[]
+  statusHistory        OrderStatusHistory[]
+  paymentRecord        Payment?
+  refundRecords        Refund[]
+  rewardRedemptions    RewardRedemption[]
+  promotionRedemptions PromotionRedemption[]
+
+  @@index([cafeId, status, createdAt], name: "idx_orders_cafe_status_created")
+  @@map("orders")
+}
+
+/// لقطة لحظية غير قابلة للتغيير لبنود الفاتورة (Immutable Snapshot)
+model OrderItem {
+  id              String  @id @default(uuid())
+  orderId         String  @map("orderId")
+  productId       String? @map("productId")
+  name            String
+  quantity        Int     @default(1)
+  unitPrice       Float   @map("unitPrice")
+  selectedSize    String? @map("selectedSize")
+  listUnitPrice   Float   @default(0) @map("listUnitPrice")
+  productDiscount Float   @default(0) @map("productDiscount")
+  costUnitPrice   Float?  @map("costUnitPrice")
+  lineTotal       Float   @default(0) @map("lineTotal")
+  metadata        Json    @default("{}") @db.JsonB
+
+  // Relationships
+  order     Order               @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([productId, orderId], name: "idx_order_items_product_order")
+  @@index([orderId], name: "order_items_orderId_idx")
+  @@map("order_items")
+}
+
+/// السجل الزمني التراكمي لانتقالات حالة الطلب
+model OrderStatusHistory {
+  id          BigInt   @id @default(autoincrement())
+  orderId     String   @map("order_id")
+  fromStatus  String?  @map("from_status") @db.VarChar(30)
+  toStatus    String   @map("to_status") @db.VarChar(30)
+  actorUserId String?  @map("actor_user_id")
+  comment     String?  @db.Text
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  // Relationships
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  actor User? @relation("StatusActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([orderId, createdAt], name: "idx_order_history_order")
+  @@map("order_status_history")
+}
+
+// ============================================================================
+// 6. PAYMENTS & REFUNDS (المدفوعات والاسترداد المالي)
+// ============================================================================
+
+/// سجل تسوية المدفوعات وبوابات الدفع
+model Payment {
+  id                     String    @id @default(uuid())
+  orderId                String    @unique @map("order_id")
+  gatewayName            String    @default("cash") @map("gateway_name") @db.VarChar(50) // cash, paymob
+  gatewayTransactionId   String?   @map("gateway_transaction_id") @db.VarChar(100)
+  gatewayOrderId         String?   @map("gateway_order_id") @db.VarChar(100)
+  amountPiasters         BigInt    @map("amount_piasters")
+  currency               String    @default("EGP") @db.VarChar(5)
+  status                 String    @default("pending") @db.VarChar(30)
+  // pending, processing, paid, failed, cancelled, refund_pending, refunded
+  gatewayResponsePayload Json?     @map("gateway_response_payload")
+  paidAt                 DateTime? @map("paid_at") @db.Timestamptz
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  refunds Refund[]
+
+  @@index([gatewayTransactionId], name: "idx_payments_gateway_tx")
+  @@map("payments")
+}
+
+/// سجل المبالغ المستردة في حال رفض أو إلغاء الطلبات
+model Refund {
+  id                String    @id @default(uuid())
+  paymentId         String    @map("payment_id")
+  orderId           String    @map("order_id")
+  amountPiasters    BigInt    @map("amount_piasters")
+  status            String    @default("pending") @db.VarChar(30) // pending, completed, failed
+  gatewayRefundId   String?   @map("gateway_refund_id") @db.VarChar(100)
+  reason            String    @db.Text
+  initiatedByUserId String?   @map("initiated_by_user_id")
+  completedAt       DateTime? @map("completed_at") @db.Timestamptz
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  payment     Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  order       Order   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  initiatedBy User?   @relation("RefundInitiator", fields: [initiatedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([paymentId], name: "idx_refunds_payment")
+  @@map("refunds")
+}
+
+// ============================================================================
+// 7. CAFÉ CUSTOMER CRM & BLOCKING (إدارة علاقات العملاء والحظر التأديبي المبرر)
+// ============================================================================
+
+/// ملف العميل الخاص بكل مقهى (CRM معزول لكل كافيه)
+model CafeCustomer {
+  id                   String    @id @default(uuid())
+  cafeId               String    @map("cafe_id")
+  customerId           String    @map("customer_id")
+  totalCompletedOrders Int       @default(0) @map("total_completed_orders")
+  totalSpentPiasters   BigInt    @default(0) @map("total_spent_piasters")
+  firstOrderAt         DateTime? @map("first_order_at") @db.Timestamptz
+  lastOrderAt          DateTime? @map("last_order_at") @db.Timestamptz
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe     Cafe @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer User @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([cafeId, customerId], name: "uq_cafe_customers_pair")
+  @@index([cafeId, totalCompletedOrders], name: "idx_cafe_customers_order_count")
+  @@map("cafe_customers")
+}
+
+/// سجل الحظر التأديبي للعميل مع إبداء الأسباب وتدخل الإدارة
+model CafeCustomerBlock {
+  id                    String    @id @default(uuid())
+  cafeId                String    @map("cafe_id")
+  customerId            String    @map("customer_id")
+  blockedByUserId       String    @map("blocked_by_user_id")
+  reason                String    @db.Text
+  isActive              Boolean   @default(true) @map("is_active")
+  unblockedAt           DateTime? @map("unblocked_at") @db.Timestamptz
+  unblockedByUserId     String?   @map("unblocked_by_user_id")
+  adminOverrideByUserId String?   @map("admin_override_by_user_id")
+  adminOverrideComment  String?   @map("admin_override_comment") @db.Text
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe            Cafe  @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer        User  @relation("BlockedCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  blockedBy       User  @relation("BlockIssuer", fields: [blockedByUserId], references: [id], onDelete: Restrict)
+  unblockedBy     User? @relation("BlockUnblocker", fields: [unblockedByUserId], references: [id], onDelete: SetNull)
+  adminOverrideBy User? @relation("BlockAdminOverride", fields: [adminOverrideByUserId], references: [id], onDelete: SetNull)
+
+  @@index([cafeId, customerId, isActive], name: "idx_active_cafe_blocks")
+  @@map("cafe_customer_blocks")
+}
+
+// ============================================================================
+// 8. LOYALTY & REWARDS ENGINE (محرك الولاء والختم الرقمي الدوراني)
+// ============================================================================
+
+/// إعدادات برنامج الولاء والختم التابع للكافيه
+model RewardProgram {
+  id                    String    @id @default(uuid())
+  cafeId                String    @map("cafe_id")
+  name                  String    @db.VarChar(150)
+  description           String?   @db.Text
+  requiredOrders        Int       @map("required_orders") // e.g. 5 orders
+  rewardType            String    @map("reward_type") @db.VarChar(30)
+  // percentage_discount, fixed_amount_discount, free_item, free_order
+  rewardValuePiasters   BigInt?   @map("reward_value_piasters")
+  rewardPercentage      Decimal?  @map("reward_percentage") @db.Decimal(5, 2)
+  rewardScope           String    @default("entire_menu") @map("reward_scope") @db.VarChar(30)
+  // entire_menu, selected_categories, selected_products
+  eligibleProductIds    Json?     @map("eligible_product_ids")
+  eligibleCategoryIds   Json?     @map("eligible_category_ids")
+  minOrderValuePiasters BigInt    @default(0) @map("min_order_value_piasters")
+  expirationDays        Int?      @map("expiration_days")
+  isActive              Boolean   @default(true) @map("is_active")
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  deactivatedAt         DateTime? @map("deactivated_at") @db.Timestamptz
+
+  // Relationships
+  cafe            Cafe                     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  progressRecords CustomerRewardProgress[]
+  redemptions     RewardRedemption[]
+
+  @@index([cafeId, isActive], name: "idx_reward_programs_cafe")
+  @@map("reward_programs")
+}
+
+/// تقدم العميل في دورات الختم الحالية
+model CustomerRewardProgress {
+  id                      String   @id @default(uuid())
+  rewardProgramId         String   @map("reward_program_id")
+  cafeId                  String   @map("cafe_id")
+  customerId              String   @map("customer_id")
+  currentCycleOrderCount  Int      @default(0) @map("current_cycle_order_count")
+  lifetimeRewardsEarned   Int      @default(0) @map("lifetime_rewards_earned")
+  lifetimeRewardsRedeemed Int      @default(0) @map("lifetime_rewards_redeemed")
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt               DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  program  RewardProgram @relation(fields: [rewardProgramId], references: [id], onDelete: Cascade)
+  customer User          @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([rewardProgramId, customerId], name: "uq_reward_progress_prog_cust")
+  @@map("customer_reward_progress")
+}
+
+/// قسائم المكافآت المكتسبة واستحقاقاتها
+model RewardRedemption {
+  id                      String    @id @default(uuid())
+  rewardProgramId         String    @map("reward_program_id")
+  cafeId                  String    @map("cafe_id")
+  customerId              String    @map("customer_id")
+  orderId                 String?   @map("order_id")
+  status                  String    @default("available") @db.VarChar(20) // available, consumed, expired
+  earnedAt                DateTime  @default(now()) @map("earned_at") @db.Timestamptz
+  consumedAt              DateTime? @map("consumed_at") @db.Timestamptz
+  expiresAt               DateTime? @map("expires_at") @db.Timestamptz
+  discountAppliedPiasters BigInt    @default(0) @map("discount_applied_piasters")
+
+  // Relationships
+  program  RewardProgram @relation(fields: [rewardProgramId], references: [id], onDelete: Restrict)
+  cafe     Cafe          @relation(fields: [cafeId], references: [id], onDelete: Restrict)
+  customer User          @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  order    Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, cafeId, status], name: "idx_reward_redemptions_cust_avail")
+  @@map("reward_redemptions")
+}
+
+// ============================================================================
+// 9. PROMOTIONS & TARGETING (محرك العروض والخصومات المجدولة والشرائح)
+// ============================================================================
+
+/// العروض والخصومات الخاصة بالكافيه
+model Promotion {
+  id                        String   @id @default(uuid())
+  cafeId                    String   @map("cafe_id")
+  titleAr                   String   @map("title_ar") @db.VarChar(150)
+  titleEn                   String   @map("title_en") @db.VarChar(150)
+  descriptionAr             String?  @map("description_ar") @db.Text
+  descriptionEn             String?  @map("description_en") @db.Text
+  discountType              String   @map("discount_type") @db.VarChar(30)
+  // percentage_discount, fixed_amount_discount, free_item
+  discountValuePiasters     BigInt?  @map("discount_value_piasters")
+  discountPercentage        Decimal? @map("discount_percentage") @db.Decimal(5, 2)
+  scope                     String   @default("entire_menu") @db.VarChar(30)
+  // entire_menu, selected_categories, selected_products
+  eligibleProductIds        Json?    @map("eligible_product_ids")
+  eligibleCategoryIds       Json?    @map("eligible_category_ids")
+  minOrderValuePiasters     BigInt   @default(0) @map("min_order_value_piasters")
+  maxTotalRedemptions       Int?     @map("max_total_redemptions")
+  maxRedemptionsPerCustomer Int      @default(1) @map("max_redemptions_per_customer")
+  currentTotalRedemptions   Int      @default(0) @map("current_total_redemptions")
+  status                    String   @default("draft") @db.VarChar(20)
+  // draft, scheduled, active, paused, expired
+  startDate                 DateTime @map("start_date") @db.Date
+  endDate                   DateTime @map("end_date") @db.Date
+  createdAt                 DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                 DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  // Relationships
+  cafe            Cafe                      @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  schedules       PromotionSchedule[]
+  targetSegments  PromotionTargetSegment[]
+  targetCustomers PromotionTargetCustomer[]
+  redemptions     PromotionRedemption[]
+
+  @@index([cafeId, status, startDate, endDate], name: "idx_promotions_cafe_status")
+  @@map("promotions")
+}
+
+/// الجدولة الزمنية للعرض (أيام وساعات محددة أسبوعياً)
+model PromotionSchedule {
+  id          BigInt @id @default(autoincrement())
+  promotionId String @map("promotion_id")
+  dayOfWeek   Int    @map("day_of_week") // 0=Sunday, 6=Saturday
+  startTime   String @map("start_time") @db.VarChar(8) // "18:00:00"
+  endTime     String @map("end_time") @db.VarChar(8) // "22:00:00"
+
+  // Relationships
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+
+  @@index([promotionId, dayOfWeek], name: "idx_promotion_schedules_lookup")
+  @@map("promotion_schedules")
+}
+
+/// شرائح استهداف العرض (جدد، نشطون، منقطعون)
+model PromotionTargetSegment {
+  id                    BigInt @id @default(autoincrement())
+  promotionId           String @map("promotion_id")
+  segmentType           String @map("segment_type") @db.VarChar(30)
+  // all_customers, new_customers, returning_customers, frequent_customers, inactive_customers
+  minOrdersThreshold    Int?   @map("min_orders_threshold")
+  inactiveDaysThreshold Int?   @map("inactive_days_threshold")
+
+  // Relationships
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+
+  @@index([promotionId], name: "idx_promotion_segments")
+  @@map("promotion_target_segments")
+}
+
+/// استهداف عملاء محددين بالاسم بالخصم المخصص
+model PromotionTargetCustomer {
+  promotionId String @map("promotion_id")
+  customerId  String @map("customer_id")
+
+  // Relationships
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  customer  User      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@id([promotionId, customerId])
+  @@map("promotion_target_customers")
+}
+
+/// سجل استخدام وتطبيق الخصومات
+model PromotionRedemption {
+  id                     String   @id @default(uuid())
+  promotionId            String   @map("promotion_id")
+  cafeId                 String   @map("cafe_id")
+  customerId             String   @map("customer_id")
+  orderId                String   @map("order_id")
+  discountAmountPiasters BigInt   @map("discount_amount_piasters")
+  redeemedAt             DateTime @default(now()) @map("redeemed_at") @db.Timestamptz
+
+  // Relationships
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Restrict)
+  cafe      Cafe      @relation(fields: [cafeId], references: [id], onDelete: Restrict)
+  customer  User      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  order     Order     @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([promotionId, customerId], name: "idx_promo_redemptions_cust_count")
+  @@map("promotion_redemptions")
+}
+
+// ============================================================================
+// 10. GOVERNANCE & AUDIT LOGS (سجل الرقابة والتدقيق غير القابل للتعديل)
+// ============================================================================
+
+/// سجل الرقابة والتدقيق الأمني التراكمي الشامل
+model AuditLog {
+  id           BigInt   @id @default(autoincrement())
+  actorUserId  String?  @map("actor_user_id")
+  cafeId       String?  @map("cafe_id")
+  action       String   @db.VarChar(100) // customer_blocked, cash_confirmed, salary_recorded, admin_override
+  resourceType String   @map("resource_type") @db.VarChar(100)
+  resourceId   String   @map("resource_id") @db.VarChar(100)
+  oldValues    Json?    @map("old_values")
+  newValues    Json?    @map("new_values")
+  ipAddress    String?  @map("ip_address") @db.VarChar(45)
+  userAgent    String?  @map("user_agent") @db.Text
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  // Relationships
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  cafe  Cafe? @relation(fields: [cafeId], references: [id], onDelete: SetNull)
+
+  @@index([actorUserId, createdAt(sort: Desc)], name: "idx_audit_logs_actor")
+  @@index([cafeId, createdAt(sort: Desc)], name: "idx_audit_logs_cafe")
+  @@index([action, createdAt(sort: Desc)], name: "idx_audit_logs_action")
+  @@map("audit_logs")
+}
+
+// ============================================================================
+// 11. NORMALIZED PLATFORM STUDIO BANNERS & CATEGORIES
+// ============================================================================
+
+model PlatformBanner {
+  id                 String    @id
+  name               String    @default("بانر ترويجي") @db.VarChar(100)
+  isVisible          Boolean   @default(true) @map("is_visible")
+  isActive           Boolean   @default(false) @map("is_active")
+  targetType         String    @default("general") @map("target_type") @db.VarChar(20)
+  targetCafeId       String?   @map("target_cafe_id")
+  targetCafeName     String?   @map("target_cafe_name") @db.VarChar(120)
+  height             Int       @default(170)
+  backgroundType     String    @default("gradient") @map("background_type") @db.VarChar(20)
+  backgroundColor    String    @default("#2D1B13") @map("background_color") @db.VarChar(16)
+  bgGradientStart    String    @default("#221208") @map("bg_gradient_start") @db.VarChar(16)
+  bgGradientEnd      String    @default("#4A2512") @map("bg_gradient_end") @db.VarChar(16)
+  backgroundImageUrl String    @default("") @map("background_image_url") @db.Text
+  bgOverlayOpacity   Float     @default(0.45) @map("bg_overlay_opacity")
+  showTag            Boolean   @default(true) @map("show_tag")
+  tag                String    @default("عرض حصري اليوم") @db.VarChar(80)
+  tagEn              String    @default("") @map("tag_en") @db.VarChar(80)
+  tagBgColor         String    @default("#ECA062") @map("tag_bg_color") @db.VarChar(16)
+  tagTextColor       String    @default("#221208") @map("tag_text_color") @db.VarChar(16)
+  showTitle          Boolean   @default(true) @map("show_title")
+  title              String    @default("") @db.VarChar(160)
+  titleEn            String    @default("") @map("title_en") @db.VarChar(160)
+  showSubtitle       Boolean   @default(true) @map("show_subtitle")
+  subtitle           String    @default("") @db.VarChar(240)
+  subtitleEn         String    @default("") @map("subtitle_en") @db.VarChar(240)
+  showPromoCode      Boolean   @default(true) @map("show_promo_code")
+  promoCode          String    @default("") @map("promo_code") @db.VarChar(50)
+  promoTextColor     String    @default("#ECA062") @map("promo_text_color") @db.VarChar(16)
+  textColor          String    @default("#FFFFFF") @map("text_color") @db.VarChar(16)
+  showSideImage      Boolean   @default(true) @map("show_side_image")
+  sideImageUrl       String    @default("") @map("side_image_url") @db.Text
+  sideImageWidth     Int       @default(85) @map("side_image_width")
+  sideImageHeight    Int       @default(95) @map("side_image_height")
+  startsAt           DateTime? @map("starts_at") @db.Timestamptz
+  endsAt             DateTime? @map("ends_at") @db.Timestamptz
+  displayOrder       Int       @default(0) @map("display_order")
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  targetCafe Cafe? @relation(fields: [targetCafeId], references: [id], onDelete: SetNull)
+
+  @@index([isVisible, displayOrder, createdAt], name: "idx_platform_banners_order")
+  @@index([targetCafeId], name: "idx_platform_banners_target_cafe")
+  @@index([startsAt, endsAt], name: "idx_platform_banners_schedule")
+  @@map("platform_banners")
+}
+
+model PlatformCategory {
+  id           String   @db.VarChar(48)
+  scope        String   @db.VarChar(24)
+  nameAr       String   @map("name_ar") @db.VarChar(80)
+  nameEn       String   @map("name_en") @db.VarChar(80)
+  displayOrder Int      @default(0) @map("display_order")
+  isActive     Boolean  @default(true) @map("is_active")
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@id([scope, id])
+  @@index([scope, isActive, displayOrder], name: "idx_platform_categories_scope_order")
+  @@map("platform_categories")
+}
