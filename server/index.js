@@ -3253,9 +3253,10 @@ const server = http.createServer(async (req, res) => {
       const cafeId = cafeMatch[1];
       const subPath = cafeMatch[2] || '';
 
-      const cafe = (!subPath && method === 'GET')
-        ? await loadCafeDirectFromPostgres(cafeId, { includeCatalog: true, includeAppearance: true })
-        : await resolveCafeForRequest(cafeId);
+      const cafe = await loadCafeDirectFromPostgres(cafeId, {
+        includeCatalog: (!subPath && method === 'GET') || (subPath.startsWith('menu') && method !== 'GET'),
+        includeAppearance: (!subPath && method === 'GET') || (subPath === 'branding' && (method === 'PUT' || method === 'PATCH')),
+      });
       if (!cafe) {
         return sendJson(res, 404, { success: false, error: `Cafe with id ${cafeId} not found` });
       }
@@ -3264,10 +3265,6 @@ const server = http.createServer(async (req, res) => {
       if (cafePermission) {
         if (!await requireCafePermission(req, res, cafeId, cafePermission.key || null, { ownerOnly: Boolean(cafePermission.ownerOnly) })) return;
       } else if (requiresCafeOwnerAuthentication(subPath, method) && !await requireCafeOwner(req, res, cafeId)) return;
-      if (STORAGE_DRIVER === 'postgres' && subPath.startsWith('menu') && method !== 'GET') {
-        const latestMenu = await readNormalizedCatalog(prisma, [cafeId]);
-        cafe.menu = latestMenu.get(cafeId) || [];
-      }
       if (method === 'GET' && ['orders', 'offers', 'customers', 'reviews', 'discount-analytics', 'staff'].includes(subPath)) {
         res.setHeader('Cache-Control', 'private, no-store');
       }
@@ -3402,20 +3399,15 @@ const server = http.createServer(async (req, res) => {
           note: body.note !== undefined ? body.note : cafe.status.note,
           badgeColor: body.badgeColor || (body.isOpen ? '#4b9a73' : '#c94332'),
         };
-        let statusOutboxSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeStatusPostgres({
-            prisma,
-            cafeId,
-            cafe,
-            runtimeSnapshot,
-            apiInstanceId: API_INSTANCE_ID,
-            jobPriority: JOB_PRIORITY.cafe_owner,
-          });
-          statusOutboxSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeStatusPostgres({
+          prisma,
+          cafeId,
+          cafe,
+          runtimeSnapshot: null,
+          apiInstanceId: API_INSTANCE_ID,
+          jobPriority: JOB_PRIORITY.cafe_owner,
+        });
+        const statusOutboxSeq = persisted?.outboxSeq || null;
         invalidateCafesDirectoryCache();
         void invalidateCafeReportsCache(cafeId);
         broadcastSyncEvent({ cafeId, action: 'status_updated', status: cafe.status, ...(statusOutboxSeq ? { sseId: statusOutboxSeq } : {}) });
@@ -3471,13 +3463,8 @@ const server = http.createServer(async (req, res) => {
         if (allowedBranding.logoImage !== undefined) cafe.logo = allowedBranding.logoImage;
         if (allowedBranding.gallery !== undefined) cafe.gallery = allowedBranding.gallery;
 
-        let brandingOutboxSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeBrandingPostgres({ prisma, cafeId, cafe, runtimeSnapshot, apiInstanceId: API_INSTANCE_ID });
-          brandingOutboxSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeBrandingPostgres({ prisma, cafeId, cafe, runtimeSnapshot: null, apiInstanceId: API_INSTANCE_ID });
+        const brandingOutboxSeq = persisted?.outboxSeq || null;
         const nextMediaUrls = [
           cafe.image,
           cafe.logo,
@@ -3546,22 +3533,17 @@ const server = http.createServer(async (req, res) => {
         };
         cafe.menu = cafe.menu || [];
         cafe.menu.unshift(newProduct);
-        let productAddSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeMenuChangesPostgres({
-            prisma,
-            cafeId,
-            cafe,
-            changedProducts: [newProduct],
-            action: 'product_added',
-            runtimeSnapshot,
-            apiInstanceId: API_INSTANCE_ID,
-            jobPriority: JOB_PRIORITY.cafe_owner,
-          });
-          productAddSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeMenuChangesPostgres({
+          prisma,
+          cafeId,
+          cafe,
+          changedProducts: [newProduct],
+          action: 'product_added',
+          runtimeSnapshot: null,
+          apiInstanceId: API_INSTANCE_ID,
+          jobPriority: JOB_PRIORITY.cafe_owner,
+        });
+        const productAddSeq = persisted?.outboxSeq || null;
         invalidateCafesDirectoryCache();
         void invalidateCafeReportsCache(cafeId);
         broadcastSyncEvent({
@@ -3587,22 +3569,17 @@ const server = http.createServer(async (req, res) => {
         }
         const updatedCount = restockedProducts.length;
         if (updatedCount > 0) {
-          let restockSeq = null;
-          if (STORAGE_DRIVER === 'postgres') {
-            const persisted = await persistCafeMenuChangesPostgres({
-              prisma,
-              cafeId,
-              cafe,
-              changedProducts: restockedProducts,
-              action: 'restock_all',
-              runtimeSnapshot,
-              apiInstanceId: API_INSTANCE_ID,
-              jobPriority: JOB_PRIORITY.cafe_owner,
-            });
-            restockSeq = persisted?.outboxSeq || null;
-          } else {
-            await saveDb();
-          }
+          const persisted = await persistCafeMenuChangesPostgres({
+            prisma,
+            cafeId,
+            cafe,
+            changedProducts: restockedProducts,
+            action: 'restock_all',
+            runtimeSnapshot: null,
+            apiInstanceId: API_INSTANCE_ID,
+            jobPriority: JOB_PRIORITY.cafe_owner,
+          });
+          const restockSeq = persisted?.outboxSeq || null;
           invalidateCafesDirectoryCache();
           void invalidateCafeReportsCache(cafeId);
           broadcastSyncEvent({
@@ -3655,22 +3632,17 @@ const server = http.createServer(async (req, res) => {
           isAvailable: body.isAvailable !== undefined ? Boolean(body.isAvailable) : (body.stock !== undefined ? Boolean(body.stock) : existing.isAvailable),
         };
         cafe.menu[pIndex] = updated;
-        let productUpdateSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeMenuChangesPostgres({
-            prisma,
-            cafeId,
-            cafe,
-            changedProducts: [updated],
-            action: 'product_updated',
-            runtimeSnapshot,
-            apiInstanceId: API_INSTANCE_ID,
-            jobPriority: JOB_PRIORITY.cafe_owner,
-          });
-          productUpdateSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeMenuChangesPostgres({
+          prisma,
+          cafeId,
+          cafe,
+          changedProducts: [updated],
+          action: 'product_updated',
+          runtimeSnapshot: null,
+          apiInstanceId: API_INSTANCE_ID,
+          jobPriority: JOB_PRIORITY.cafe_owner,
+        });
+        const productUpdateSeq = persisted?.outboxSeq || null;
         if (existing.image && updated.image && existing.image !== updated.image) {
           void deleteUnusedBrandingMedia({ cafeId, previousUrls: [existing.image], nextUrls: [updated.image] });
         }
@@ -3707,22 +3679,17 @@ const server = http.createServer(async (req, res) => {
         const newStock = body.stock !== undefined ? Boolean(body.stock) : !current.stock;
         current.stock = newStock;
         current.isAvailable = newStock;
-        let stockSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeMenuChangesPostgres({
-            prisma,
-            cafeId,
-            cafe,
-            changedProducts: [current],
-            action: 'stock_toggled',
-            runtimeSnapshot,
-            apiInstanceId: API_INSTANCE_ID,
-            jobPriority: JOB_PRIORITY.cafe_owner,
-          });
-          stockSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeMenuChangesPostgres({
+          prisma,
+          cafeId,
+          cafe,
+          changedProducts: [current],
+          action: 'stock_toggled',
+          runtimeSnapshot: null,
+          apiInstanceId: API_INSTANCE_ID,
+          jobPriority: JOB_PRIORITY.cafe_owner,
+        });
+        const stockSeq = persisted?.outboxSeq || null;
         invalidateCafesDirectoryCache();
         void invalidateCafeReportsCache(cafeId);
         broadcastSyncEvent({
@@ -3746,22 +3713,17 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { success: false, error: 'Product not found' });
         }
         cafe.menu = cafe.menu.filter((p) => p.id !== prodId && p.name !== prodId);
-        let productDeleteSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          const persisted = await persistCafeMenuChangesPostgres({
-            prisma,
-            cafeId,
-            cafe,
-            removedProductIds: removedItems.map((p) => p.id),
-            action: 'product_deleted',
-            runtimeSnapshot,
-            apiInstanceId: API_INSTANCE_ID,
-            jobPriority: JOB_PRIORITY.cafe_owner,
-          });
-          productDeleteSeq = persisted?.outboxSeq || null;
-        } else {
-          await saveDb();
-        }
+        const persisted = await persistCafeMenuChangesPostgres({
+          prisma,
+          cafeId,
+          cafe,
+          removedProductIds: removedItems.map((p) => p.id),
+          action: 'product_deleted',
+          runtimeSnapshot: null,
+          apiInstanceId: API_INSTANCE_ID,
+          jobPriority: JOB_PRIORITY.cafe_owner,
+        });
+        const productDeleteSeq = persisted?.outboxSeq || null;
         const removedUrls = removedItems.map((p) => p.image).filter(Boolean);
         if (removedUrls.length) {
           void deleteUnusedBrandingMedia({ cafeId, previousUrls: removedUrls, nextUrls: [] });
@@ -3903,30 +3865,14 @@ const server = http.createServer(async (req, res) => {
       // POST /api/cafes/:cafeId/offers (Create Offer directly in PostgreSQL, zero saveDb)
       if (subPath === 'offers' && method === 'POST') {
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const newOffer = await upsertCafeOffer(prisma, cafeId, body);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          invalidatePublicOffersCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'offer_added', offer: newOffer },
-            { eventType: 'offer.added', aggregateId: newOffer?.id || cafeId, publish: true },
-          );
-          return sendJson(res, 201, { success: true, data: newOffer });
-        }
-        const newOffer = {
-          id: body.id || `offer_${Date.now()}`,
-          cafeId,
-          code: body.code || `CUP${Math.floor(100 + Math.random() * 900)}`,
-          title: body.title || 'عرض خاص',
-          isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
-          status: body.status || 'active',
-          createdAt: new Date().toISOString(),
-        };
-        cafe.offers = cafe.offers || [];
-        cafe.offers.unshift(newOffer);
-        await saveDb();
-        broadcastSyncEvent({ cafeId, action: 'offer_added', offer: newOffer });
+        const newOffer = await upsertCafeOffer(prisma, cafeId, body);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        invalidatePublicOffersCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'offer_added', offer: newOffer },
+          { eventType: 'offer.added', aggregateId: newOffer?.id || cafeId, publish: true },
+        );
         return sendJson(res, 201, { success: true, data: newOffer });
       }
 
@@ -3935,41 +3881,29 @@ const server = http.createServer(async (req, res) => {
       if (offerPutMatch && (method === 'PUT' || method === 'PATCH')) {
         const offerId = offerPutMatch[1];
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const updated = await upsertCafeOffer(prisma, cafeId, body, offerId);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          invalidatePublicOffersCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'offer_updated', offer: updated },
-            { eventType: 'offer.updated', aggregateId: offerId, publish: true },
-          );
-          return sendJson(res, 200, { success: true, data: updated });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        const updated = await upsertCafeOffer(prisma, cafeId, body, offerId);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        invalidatePublicOffersCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'offer_updated', offer: updated },
+          { eventType: 'offer.updated', aggregateId: offerId, publish: true },
+        );
+        return sendJson(res, 200, { success: true, data: updated });
       }
 
       // PATCH /api/cafes/:cafeId/offers/:offerId/toggle
       const offerToggleMatch = subPath.match(/^offers\/([a-zA-Z0-9_-]+)\/toggle$/);
       if (offerToggleMatch && (method === 'PATCH' || method === 'POST')) {
         const offerId = offerToggleMatch[1];
-        if (STORAGE_DRIVER === 'postgres') {
-          const offer = await toggleCafeOffer(prisma, cafeId, offerId);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          invalidatePublicOffersCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'offer_toggled', offer },
-            { eventType: 'offer.toggled', aggregateId: offerId, publish: true },
-          );
-          return sendJson(res, 200, { success: true, data: offer });
-        }
-        cafe.offers = cafe.offers || [];
-        const offer = cafe.offers.find((o) => o.id === offerId);
-        if (!offer) return sendJson(res, 404, { success: false, error: 'Offer not found' });
-        offer.isActive = !offer.isActive;
-        await saveDb();
-        broadcastSyncEvent({ cafeId, action: 'offer_toggled', offer });
+        const offer = await toggleCafeOffer(prisma, cafeId, offerId);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        invalidatePublicOffersCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'offer_toggled', offer },
+          { eventType: 'offer.toggled', aggregateId: offerId, publish: true },
+        );
         return sendJson(res, 200, { success: true, data: offer });
       }
 
@@ -3977,20 +3911,14 @@ const server = http.createServer(async (req, res) => {
       const offerDelMatch = subPath.match(/^offers\/([a-zA-Z0-9_-]+)$/);
       if (offerDelMatch && method === 'DELETE') {
         const offerId = offerDelMatch[1];
-        if (STORAGE_DRIVER === 'postgres') {
-          await deleteCafeOffer(prisma, cafeId, offerId);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          invalidatePublicOffersCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'offer_deleted', offerId },
-            { eventType: 'offer.deleted', aggregateId: offerId, publish: true },
-          );
-          return sendJson(res, 200, { success: true, message: 'Offer deleted' });
-        }
-        cafe.offers = (cafe.offers || []).filter((o) => o.id !== offerId);
-        await saveDb();
-        broadcastSyncEvent({ cafeId, action: 'offer_deleted', offerId });
+        await deleteCafeOffer(prisma, cafeId, offerId);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        invalidatePublicOffersCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'offer_deleted', offerId },
+          { eventType: 'offer.deleted', aggregateId: offerId, publish: true },
+        );
         return sendJson(res, 200, { success: true, message: 'Offer deleted' });
       }
 
@@ -4748,35 +4676,7 @@ const server = http.createServer(async (req, res) => {
           );
           return sendJson(res, 200, { success: true, data: cust });
         }
-        const phone = (body.phone || '').trim();
-        const cups = Math.max(1, Math.min(50, parseInt(body.cups, 10) || 1));
-        cafe.customers = cafe.customers || [];
-        let cust = cafe.customers.find((c) => c.phone.replace(/[^0-9]/g, '').slice(-9) === phone.replace(/[^0-9]/g, '').slice(-9));
-        if (cust) {
-          cust.stampsCount = (cust.stampsCount || 0) + cups;
-          cust.orders = (cust.orders || 0) + 1;
-          cust.lastVisit = 'اليوم';
-        } else {
-          cust = {
-            id: `cust_${Date.now()}`,
-            name: body.customerName || `عميل (${phone})`,
-            nameEn: body.customerName || `Customer (${phone})`,
-            phone,
-            segmentKey: 'new',
-            segment: '🌱 عميل جديد',
-            orders: 1,
-            stampsCount: cups,
-            totalSpent: 0,
-            spent: '0 ج.م',
-            fav: '',
-            lastVisit: 'اليوم',
-            discount: 'لا يوجد',
-          };
-          cafe.customers.unshift(cust);
-        }
-        await saveDb();
-        broadcastSyncEvent({ cafeId, action: 'stamp_recorded', customer: cust });
-        return sendJson(res, 200, { success: true, data: cust });
+        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
       }
     }
 
@@ -4785,40 +4685,39 @@ const server = http.createServer(async (req, res) => {
     // -------------------------------------------------------------------------
     async function loadCafeDirectFromPostgres(cafeId, { includeCatalog = true, includeAppearance = false } = {}) {
       const rows = await prisma.$queryRawUnsafe(
-        `SELECT id, name, "nameEn", category, location, phone, rating::float AS rating,
-                COALESCE("isOpen", TRUE) AS "isOpen", COALESCE("statusNote", '') AS "statusNote",
-                "brandColorHex", "brandFont", COALESCE("requiredOrdersForReward", 6)::int AS "requiredOrdersForReward",
-                COALESCE(is_listed, TRUE) AS "isListed", COALESCE(is_test, FALSE) AS "isTest",
-                area_id AS "areaId"
-         FROM cafes WHERE id = $1 LIMIT 1`,
+        `SELECT to_jsonb(c) AS row_json FROM cafes c WHERE c.id = $1 LIMIT 1`,
         cafeId,
       );
-      const row = rows[0];
+      const row = rows[0]?.row_json;
       if (!row) return null;
       const [catalogs, appearances] = await Promise.all([
         includeCatalog ? readNormalizedCatalog(prisma, [cafeId]) : Promise.resolve(null),
         includeAppearance ? readNormalizedAppearance(prisma, [cafeId]) : Promise.resolve(null),
       ]);
+      const name = row.name || row.name_ar || '';
+      const nameEn = row.nameEn || row.name_en || name;
+      const isOpen = row.isOpen !== undefined ? row.isOpen !== false : row.is_open_manually !== false;
+      const statusNote = row.statusNote ?? row.status_note ?? '';
       return {
         id: row.id,
-        name: row.name || '',
-        nameEn: row.nameEn || row.name || '',
+        name,
+        nameEn,
         category: row.category || 'مقهى مختص',
         location: row.location || '',
-        phone: row.phone || '',
+        phone: row.phone || row.phone_number || '',
         rating: Number(row.rating ?? 0),
-        requiredOrdersForReward: Number(row.requiredOrdersForReward || 6),
-        isListed: row.isListed !== false,
-        isTest: row.isTest === true,
-        areaId: row.areaId || null,
-        brandColorHex: row.brandColorHex || '#b96d3c',
-        brandFont: row.brandFont || 'Cairo',
+        requiredOrdersForReward: Number(row.requiredOrdersForReward ?? 6),
+        isListed: row.is_listed !== undefined ? row.is_listed !== false : true,
+        isTest: row.is_test === true,
+        areaId: row.area_id || row.areaId || null,
+        brandColorHex: row.brandColorHex || row.brand_color_hex || '#b96d3c',
+        brandFont: row.brandFont || row.brand_font || 'Cairo',
         menu: catalogs ? (catalogs.get(cafeId) || []) : [],
         branding: appearances ? (appearances.get(cafeId) || {}) : {},
         status: {
-          isOpen: row.isOpen !== false,
-          stateKey: row.isOpen !== false ? 'open' : 'closed',
-          note: row.statusNote || '',
+          isOpen,
+          stateKey: isOpen ? 'open' : 'closed',
+          note: statusNote,
         },
       };
     }
