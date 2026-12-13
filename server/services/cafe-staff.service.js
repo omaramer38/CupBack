@@ -41,6 +41,32 @@ export const ROLE_PRESETS = {
 const ALLOWED_ROLE_KEYS = new Set(['cafe_manager', 'barista', 'cashier', 'custom']);
 const ALLOWED_STATUSES = new Set(['active', 'invited', 'suspended']);
 const INVITE_TTL_HOURS = 72;
+const STAFF_AUTH_CACHE_TTL_MS = 15_000;
+const STAFF_AUTH_CACHE_MAX_ENTRIES = 5_000;
+const staffAuthCacheByPrisma = new WeakMap();
+
+function getStaffAuthCacheMap(prisma) {
+  if (!prisma || typeof prisma !== 'object') return null;
+  let map = staffAuthCacheByPrisma.get(prisma);
+  if (!map) {
+    map = new Map();
+    staffAuthCacheByPrisma.set(prisma, map);
+  }
+  return map;
+}
+
+export function invalidateStaffAuthCache(prisma, userId, cafeId = null) {
+  const map = getStaffAuthCacheMap(prisma);
+  if (!map || !userId) return;
+  const uid = String(userId);
+  if (cafeId) {
+    map.delete(`${String(cafeId)}:${uid}`);
+    return;
+  }
+  for (const key of map.keys()) {
+    if (key.endsWith(`:${uid}`)) map.delete(key);
+  }
+}
 
 let staffSchemaInitialized = false;
 
@@ -133,7 +159,17 @@ export async function writeStaffAuditLog(prisma, {
   );
 }
 
-export async function getStaffAuthContext(prisma, userId, cafeId) {
+export async function getStaffAuthContext(prisma, userId, cafeId, { bypassCache = false } = {}) {
+  const cacheMap = !bypassCache ? getStaffAuthCacheMap(prisma) : null;
+  const cacheKey = `${String(cafeId)}:${String(userId)}`;
+  const now = Date.now();
+  if (cacheMap) {
+    const cached = cacheMap.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+  }
+
   await ensureCafeStaffSchema(prisma);
   const rows = await prisma.$queryRawUnsafe(
     `SELECT cs.id AS "staffId",
@@ -174,7 +210,7 @@ export async function getStaffAuthContext(prisma, userId, cafeId) {
     permissions = permRows.map((r) => r.name).filter((k) => ALLOWED_PERMISSION_KEYS.has(k));
   }
 
-  return {
+  const result = {
     staffId: staff.staffId,
     cafeId: staff.cafeId,
     userId: staff.userId,
@@ -184,6 +220,19 @@ export async function getStaffAuthContext(prisma, userId, cafeId) {
     displayName: staff.displayName,
     permissions,
   };
+  if (cacheMap) {
+    if (cacheMap.size >= STAFF_AUTH_CACHE_MAX_ENTRIES) {
+      for (const [k, v] of cacheMap.entries()) {
+        if (v.expiresAt <= now) cacheMap.delete(k);
+      }
+      if (cacheMap.size >= STAFF_AUTH_CACHE_MAX_ENTRIES) {
+        const oldestKey = cacheMap.keys().next().value;
+        if (oldestKey !== undefined) cacheMap.delete(oldestKey);
+      }
+    }
+    cacheMap.set(cacheKey, { value: result, expiresAt: now + STAFF_AUTH_CACHE_TTL_MS });
+  }
+  return result;
 }
 
 export async function listCafeStaff(prisma, cafeId, options = {}) {
@@ -477,6 +526,8 @@ export async function createOrInviteCafeStaff(prisma, cafeId, payload = {}, acto
     );
   }
 
+  invalidateStaffAuthCache(prisma, userId, cafeId);
+
   await writeStaffAuditLog(prisma, {
     actorUserId: actor.userId,
     cafeId,
@@ -614,6 +665,8 @@ export async function updateCafeStaff(prisma, cafeId, staffId, payload = {}, act
     userAgent: actor.userAgent,
   });
 
+  invalidateStaffAuthCache(prisma, current.user_id, cafeId);
+
   const listed = await listCafeStaff(prisma, cafeId, { page: 1, pageSize: 100 });
   const updated = listed.items.find((item) => item.id === staffId) || null;
   return { statusCode: 200, staff: updated };
@@ -656,7 +709,9 @@ export async function removeCafeStaff(prisma, cafeId, staffId, actor = {}) {
     userAgent: actor.userAgent,
   });
 
-  return { statusCode: 200, removed: true };
+  invalidateStaffAuthCache(prisma, current.userId, cafeId);
+
+  return { statusCode: 200, removed: true, userId: current.userId };
 }
 
 export async function acceptStaffInvitation(prisma, { token, password }) {
@@ -700,6 +755,8 @@ export async function acceptStaffInvitation(prisma, { token, password }) {
     `UPDATE staff_invitations SET accepted_at = NOW() WHERE id = $1`,
     inv.inviteId,
   );
+
+  invalidateStaffAuthCache(prisma, inv.userId, inv.cafeId);
 
   await writeStaffAuditLog(prisma, {
     actorUserId: inv.userId,

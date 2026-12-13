@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -382,12 +383,100 @@ test('Phase 2a: strict roles, cross-cafe isolation, owner barista lifecycle, and
     });
     assert.equal(beforeRevokeRes.status, 200);
 
-    // 8. Owner revokes barista mid-session -> very next request is rejected immediately, and login fails
+    // 7b. Role separation the other way round: barista token must NOT act as a customer
+    const baristaAsCustomerOrderRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${activeSessionToken}`,
+      },
+      body: JSON.stringify({
+        cafeId: cafeAId,
+        items: [{ id: 'item_1', quantity: 1 }],
+        orderType: 'pickup',
+      }),
+    });
+    assert.ok(baristaAsCustomerOrderRes.status === 401 || baristaAsCustomerOrderRes.status === 403);
+
+    const baristaAsCustomerHistoryRes = await fetch(`${baseUrl}/api/orders/history`, {
+      headers: { Authorization: `Bearer ${activeSessionToken}` },
+    });
+    assert.ok(baristaAsCustomerHistoryRes.status === 401 || baristaAsCustomerHistoryRes.status === 403);
+
+    const baristaAsCustomerProfileRes = await fetch(`${baseUrl}/api/customer/auth/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${activeSessionToken}`,
+      },
+      body: JSON.stringify({ fullName: 'Hacked Customer' }),
+    });
+    assert.ok(baristaAsCustomerProfileRes.status === 401 || baristaAsCustomerProfileRes.status === 403);
+
+    // 8. Open SSE stream is closed immediately at revoke time and receives no further events
+    const sseState = {
+      chunksAfterRevoke: '',
+      closed: false,
+      revokedAt: false,
+    };
+    let sseReq;
+    const sseClosedPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('SSE stream did not close on revoke')), 5_000);
+      sseReq = http.get(
+        `${baseUrl}/api/events`,
+        { headers: { Authorization: `Bearer ${activeSessionToken}` } },
+        (sseRes) => {
+          if (sseRes.statusCode !== 200) {
+            clearTimeout(timer);
+            reject(new Error(`Expected SSE 200, got ${sseRes.statusCode}`));
+            return;
+          }
+          sseRes.on('data', (chunk) => {
+            if (sseState.revokedAt) {
+              sseState.chunksAfterRevoke += chunk.toString();
+            }
+          });
+          const onClose = () => {
+            clearTimeout(timer);
+            sseState.closed = true;
+            resolve();
+          };
+          sseRes.once('end', onClose);
+          sseRes.once('close', onClose);
+        },
+      );
+      sseReq.on('error', (err) => {
+        if (!sseState.closed) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    });
+
+    // Give the SSE stream a moment to register before revoking
+    await new Promise((r) => setTimeout(r, 150));
+
+    // 9. Owner revokes barista mid-session -> SSE stream closes, very next request is 401, and login fails
+    sseState.revokedAt = true;
     const revokeRes = await fetch(`${baseUrl}/api/cafes/${cafeAId}/staff/${baristaStaffId}/revoke`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${ownerAToken}` },
     });
     assert.equal(revokeRes.status, 200);
+
+    await sseClosedPromise;
+    assert.equal(sseState.closed, true);
+    // Emit a new cafe event after revoke and verify revoked SSE client receives nothing
+    await fetch(`${baseUrl}/api/cafes/${cafeAId}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerAToken}`,
+      },
+      body: JSON.stringify({ isOpen: false }),
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(sseState.chunksAfterRevoke, '');
 
     const immediateNextRes = await fetch(`${baseUrl}/api/cafes/${cafeAId}/orders`, {
       headers: { Authorization: `Bearer ${activeSessionToken}` },

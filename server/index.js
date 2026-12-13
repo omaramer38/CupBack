@@ -1529,6 +1529,25 @@ async function emitRealtimeEvent(payload = {}, {
   return sseId;
 }
 
+function closeRevokedStaffSseClients(userId, cafeId = null) {
+  if (!userId) return 0;
+  let closed = 0;
+  for (const [client, context] of sseClients.entries()) {
+    if (context?.userId !== userId) continue;
+    if (cafeId && context.cafeId && context.cafeId !== cafeId) continue;
+    sseClients.delete(client);
+    try {
+      if (!client.destroyed && !client.writableEnded) {
+        client.end();
+      }
+    } catch {
+      // ignore socket close errors
+    }
+    closed += 1;
+  }
+  return closed;
+}
+
 async function drainSseClients(signal = 'SIGTERM') {
   const retryMs = SSE_SHUTDOWN_RETRY_MS;
   const reconnectFrame = formatSseMessage({
@@ -2558,6 +2577,10 @@ const server = http.createServer(async (req, res) => {
           eventStreamAccess = { status: 401, context: null };
         }
       }
+      if (eventStreamAccess.status === 200 && ownerSession) {
+        eventStreamAccess.context.userId = ownerSession.sub;
+        eventStreamAccess.context.role = ownerSession.role;
+      }
       if (eventStreamAccess.status !== 200) {
         const customer = await getCustomerFromRequest(req, customerAuthService);
         eventStreamAccess = authorizeCustomerEventStream(customer);
@@ -2780,7 +2803,7 @@ const server = http.createServer(async (req, res) => {
       if (!permCtx) return;
       const cafe = await loadCafeDirectFromPostgres(cafeId, { includeCatalog: true, includeAppearance: true });
       if (!cafe) return sendJson(res, 404, { success: false, error: 'Cafe not found' });
-      if (permCtx.role === 'cafe_staff') {
+      if (permCtx.role === 'cafe_staff' || permCtx.role === 'barista') {
         const data = await loadStaffScopedDashboardData({
           prisma,
           cafe,
@@ -3879,6 +3902,9 @@ const server = http.createServer(async (req, res) => {
           userAgent: req.headers['user-agent'] || null,
         });
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
+        if (result.staff?.userId && (!result.staff.isActive || result.staff.status !== 'active')) {
+          closeRevokedStaffSseClients(result.staff.userId, cafeId);
+        }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staff: result.staff },
           { eventType: 'staff.updated', aggregateId: staffId },
@@ -3897,6 +3923,9 @@ const server = http.createServer(async (req, res) => {
           userAgent: req.headers['user-agent'] || null,
         });
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
+        if (result.userId) {
+          closeRevokedStaffSseClients(result.userId, cafeId);
+        }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staffId },
           { eventType: 'staff.updated', aggregateId: staffId },
@@ -3916,6 +3945,9 @@ const server = http.createServer(async (req, res) => {
           userAgent: req.headers['user-agent'] || null,
         });
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
+        if (result.staff?.userId) {
+          closeRevokedStaffSseClients(result.staff.userId, cafeId);
+        }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staff: result.staff },
           { eventType: 'staff.updated', aggregateId: staffId },
@@ -4836,7 +4868,7 @@ const server = http.createServer(async (req, res) => {
     if (orderStatusMatch && (method === 'PATCH' || method === 'PUT')) {
       const orderId = decodeURIComponent(orderStatusMatch[1]);
       const ownerSession = getOwnerSession(req);
-      if (!ownerSession || !['cafe_owner', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
         return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
       }
       const foundCafeId = ownerSession.cafeId;
@@ -5030,7 +5062,7 @@ const server = http.createServer(async (req, res) => {
 
       const ownerSession = getOwnerSession(req);
       let ownerAllowed = false;
-      if (ownerSession?.cafeId === foundCafeId && ['cafe_owner', 'cafe_staff'].includes(ownerSession.role)) {
+      if (ownerSession?.cafeId === foundCafeId && ['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role)) {
         if (!await requireCafePermission(req, res, foundCafeId, 'cash_confirm')) return;
         ownerAllowed = true;
       }
