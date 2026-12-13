@@ -26,6 +26,7 @@ import { CustomerAuthError, CustomerAuthService } from './services/customer-auth
 import { createSmsProvider } from './services/sms/sms-provider.factory.js';
 import { validateEnvironment } from './config/environment.js';
 import { canonicalizeEgyptianPhone } from './services/phone-normalization.service.js';
+import { recordCashOrderCompletionLedger } from './modules/payments/cash-order-ledger.service.js';
 import { createHealthService } from './services/health.service.js';
 import { installConsoleLogRedaction, sanitizeLogMessage } from './services/log-sanitizer.service.js';
 import {
@@ -1018,7 +1019,7 @@ async function saveSingleOrderRecord(cafeId, order, { expectedState } = {}) {
 
   const outboxSeq = await prisma.$transaction(async (tx) => {
     const currentRows = await tx.$queryRawUnsafe(
-      'SELECT status FROM orders WHERE id = $1 AND "cafeId" = $2 FOR UPDATE', String(order.id), String(cafeId),
+      'SELECT status, payment_type AS "paymentType" FROM orders WHERE id = $1 AND "cafeId" = $2 FOR UPDATE', String(order.id), String(cafeId),
     );
     if (!currentRows.length) throw Object.assign(new Error(`Relational order ${order.id} is missing for cafe ${cafeId}.`), { statusCode: 404 });
     if (expectedState !== undefined && currentRows[0].status !== expectedState) {
@@ -1029,12 +1030,56 @@ async function saveSingleOrderRecord(cafeId, order, { expectedState } = {}) {
       create: { collection: 'orders', recordId, payload, updatedAt: new Date() },
       update: { payload, updatedAt: new Date() },
     });
-    const orderRowsUpdated = await tx.$executeRawUnsafe(
-      'UPDATE orders SET status = $1, "updatedAt" = NOW() WHERE id = $2 AND "cafeId" = $3',
-      order.state || order.status,
-      String(order.id),
-      String(cafeId),
-    );
+    const nextState = order.state || order.status;
+    let orderRowsUpdated = 0;
+    if (nextState === 'rejected') {
+      orderRowsUpdated = await tx.$executeRawUnsafe(
+        `UPDATE orders
+         SET status = $1,
+             rejected_by_user_id = COALESCE($4, rejected_by_user_id),
+             rejected_by_role = COALESCE($5, rejected_by_role),
+             rejected_at = COALESCE($6::timestamptz, rejected_at, NOW()),
+             rejection_reason = COALESCE($7, rejection_reason),
+             "updatedAt" = NOW()
+         WHERE id = $2 AND "cafeId" = $3`,
+        nextState,
+        String(order.id),
+        String(cafeId),
+        order.rejectedByUserId || null,
+        order.rejectedByRole || null,
+        order.rejectedAt || null,
+        order.rejectionReason || null,
+      );
+    } else if (nextState === 'done') {
+      orderRowsUpdated = await tx.$executeRawUnsafe(
+        `UPDATE orders
+         SET status = $1,
+             handed_over_by_user_id = COALESCE($4, handed_over_by_user_id),
+             handed_over_at = COALESCE($5::timestamptz, handed_over_at, NOW()),
+             "updatedAt" = NOW()
+         WHERE id = $2 AND "cafeId" = $3`,
+        nextState,
+        String(order.id),
+        String(cafeId),
+        order.handedOverByUserId || null,
+        order.handedOverAt || null,
+      );
+      if (currentRows[0].paymentType === 'cash') {
+        await recordCashOrderCompletionLedger(tx, {
+          orderId: order.id,
+          cafeId,
+          subtotalPiasters: Math.round(Number(order.subtotal || 0) * 100),
+          totalPiasters: Math.round(Number(order.amount || 0) * 100),
+        });
+      }
+    } else {
+      orderRowsUpdated = await tx.$executeRawUnsafe(
+        'UPDATE orders SET status = $1, "updatedAt" = NOW() WHERE id = $2 AND "cafeId" = $3',
+        nextState,
+        String(order.id),
+        String(cafeId),
+      );
+    }
     if (orderRowsUpdated !== 1) throw new Error(`Relational order ${order.id} is missing for cafe ${cafeId}.`);
     return insertOutboxEvent(tx, {
       eventType: 'order.updated',
@@ -1156,12 +1201,17 @@ async function persistNewOrderAtomically(cafeId, order, {
       `INSERT INTO orders (
         id, "cafeId", "customerName", "customerPhone", "customerNotes", total, subtotal,
         discount, "offerId", "offerCode", "idempotencyKey", "orderType", "paymentMethod",
+        fulfilment_type, payment_type, self_collect,
         status, loyalty_program_id, loyalty_stamps_redeemed, "createdAt", "updatedAt"
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::timestamp,$17::timestamp)`,
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::timestamp,$20::timestamp)`,
       order.id, cafeId, order.customerName, order.customerPhone || null, order.customerNotes || null,
       Number(order.amount || 0), Number(order.subtotal || 0), Number(order.discount || 0),
       order.offerId || '', order.offerCode || '', order.idempotencyKey || null,
-      order.orderType || 'pickup', order.paymentMethod || 'cash', order.state || 'new',
+      order.orderType || 'pickup', order.paymentMethod || 'cash',
+      order.fulfilmentType || 'in_cafe',
+      order.paymentType || 'cash',
+      order.selfCollect !== undefined ? Boolean(order.selfCollect) : true,
+      order.state || 'new',
       loyaltyRedemption?.program?.id || null,
       redeemedLoyaltyInfo ? Number(redeemedLoyaltyInfo.redeemedStamps || 0) : 0,
       order.createdAt,
@@ -4430,17 +4480,26 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { success: true, data: postLockCached, duplicate: true });
         }
 
+        const rawFulfilment = typeof body.fulfilmentType === 'string'
+          ? body.fulfilmentType.trim().toLowerCase()
+          : (typeof body.fulfilment === 'string' ? body.fulfilment.trim().toLowerCase() : '');
+        if (rawFulfilment && !['delivery', 'in_cafe'].includes(rawFulfilment)) {
+          return sendJson(res, 400, { success: false, error: 'نوع تنفيذ الطلب يجب أن يكون delivery أو in_cafe.' });
+        }
+        const rawOrderType = String(body.orderType || '').trim().toLowerCase();
         if (!isPosOrder) {
           if (body.orderType !== undefined && body.orderType !== null && typeof body.orderType !== 'string') {
             return sendJson(res, 400, { success: false, error: 'طريقة الاستلام غير صالحة.' });
           }
-          const rawOrderType = String(body.orderType || '').trim().toLowerCase();
           if (rawOrderType.includes('dine') || rawOrderType.includes('تناول')) {
             return sendJson(res, 400, { success: false, error: 'خدمة تناول الطلب داخل الكافيه غير متاحة حالياً. الطلبات متاحة للاستلام فقط.' });
           }
           const allowedPickupTypes = new Set([
             '',
             'pickup',
+            'in_cafe',
+            'delivery',
+            'توصيل',
             'استلام من الكافيه (pickup)',
             'استلام من الفرع (pickup)',
             'استلام من الكافيه',
@@ -4450,7 +4509,19 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 400, { success: false, error: 'طريقة الاستلام غير صالحة.' });
           }
         }
-        const normalizedOrderType = isPosOrder ? 'pos' : 'استلام من الكافيه (Pickup)';
+        const fulfilmentType = rawFulfilment || ((rawOrderType === 'delivery' || rawOrderType === 'توصيل') ? 'delivery' : 'in_cafe');
+        if (fulfilmentType === 'delivery' && body.selfCollect === true) {
+          return sendJson(res, 400, { success: false, error: 'طلبات التوصيل لا يمكن أن تكون استلام ذاتي.' });
+        }
+        if (body.selfCollect !== undefined && typeof body.selfCollect !== 'boolean') {
+          return sendJson(res, 400, { success: false, error: 'قيمة selfCollect يجب أن تكون boolean.' });
+        }
+        const selfCollect = fulfilmentType === 'delivery'
+          ? false
+          : (body.selfCollect !== undefined ? body.selfCollect : true);
+        const normalizedOrderType = isPosOrder
+          ? 'pos'
+          : (fulfilmentType === 'delivery' ? 'delivery' : 'استلام من الكافيه (Pickup)');
 
         const cafe = await loadCafeDirectFromPostgres(targetCafeId, { includeCatalog: false });
         if (!cafe) {
@@ -4723,9 +4794,14 @@ const server = http.createServer(async (req, res) => {
           getCafeBillingContractCached(targetCafeId),
         ]);
 
-        // Validate paymentMethod strictly (never trust client claiming online Visa payment without gateway verification)
+        // Validate paymentMethod / paymentType strictly (never trust client claiming online Visa payment without gateway verification)
+        const rawPaymentType = typeof body.paymentType === 'string' ? body.paymentType.trim().toLowerCase() : '';
+        if (rawPaymentType && !['cash', 'card'].includes(rawPaymentType)) {
+          return sendJson(res, 400, { success: false, error: 'نوع الدفع يجب أن يكون cash أو card.' });
+        }
         const rawPaymentMethod = typeof body.paymentMethod === 'string' ? body.paymentMethod.trim().toLowerCase() : '';
-        const wantsOnlineVisa = rawPaymentMethod.includes('visa') ||
+        const wantsOnlineVisa = rawPaymentType === 'card' ||
+          rawPaymentMethod.includes('visa') ||
           rawPaymentMethod.includes('card') ||
           rawPaymentMethod.includes('online') ||
           rawPaymentMethod.includes('فيزا') ||
@@ -4737,6 +4813,7 @@ const server = http.createServer(async (req, res) => {
             error: 'الدفع الإلكتروني بالفيزا قيد التفعيل حالياً مع بوابة الدفع. يرجى اختيار الدفع كاش عند الاستلام.',
           });
         }
+        const paymentType = 'cash';
         if (!isPosOrder && cafeSettings.allowCashOnCounter === false) {
           return sendJson(res, 400, {
             success: false,
@@ -4798,6 +4875,9 @@ const server = http.createServer(async (req, res) => {
           state: initialState, // 'new' | 'preparing' | 'ready' | 'done' | 'rejected'
           orderType: normalizedOrderType,
           paymentMethod: 'كاش عند الاستلام',
+          fulfilmentType,
+          paymentType,
+          selfCollect,
           createdAt: new Date().toISOString(),
           idempotencyKey,
         };
@@ -4884,16 +4964,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // PATCH /api/orders/:orderId/status
-    const orderStatusMatch = pathname.match(/^\/api\/orders\/([#a-zA-Z0-9_-]+)\/status$/);
-    if (orderStatusMatch && (method === 'PATCH' || method === 'PUT')) {
-      const orderId = decodeURIComponent(orderStatusMatch[1]);
-      const ownerSession = getOwnerSession(req);
-      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
-        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
-      }
-      const foundCafeId = ownerSession.cafeId;
-      if (!await requireCafePermission(req, res, foundCafeId, 'orders')) return;
+    async function loadOrderForCafe(foundCafeId, orderId) {
       const orderIds = [...new Set([orderId, orderId.startsWith('#') ? orderId.slice(1) : `#${orderId}`])];
       const persisted = await prisma.runtimeRecord.findMany({
         where: { collection: 'orders', recordId: { in: orderIds.map((id) => `${foundCafeId}:${id}`) } },
@@ -4930,12 +5001,24 @@ const server = http.createServer(async (req, res) => {
           };
         }
       }
+      return foundOrder;
+    }
+
+    function hasImmutableOrderFieldMutation(body) {
+      if (!body || typeof body !== 'object') return false;
+      return ['fulfilmentType', 'fulfilment', 'paymentType', 'selfCollect', 'orderType', 'paymentMethod']
+        .some((k) => body[k] !== undefined);
+    }
+
+    async function executeOrderStatusTransition(req, res, foundCafeId, orderId, nextState, rejectionReason, permCtx) {
+      const foundOrder = await loadOrderForCafe(foundCafeId, orderId);
       if (!foundOrder) return sendJson(res, 404, { success: false, error: `Order ${orderId} not found` });
-      const body = await parseJsonBody(req);
-      const nextState = body.state; // 'new' | 'preparing' | 'ready' | 'done' | 'rejected'
-      const rejectionReason = body.rejectionReason;
-      if (rejectionReason !== undefined && (typeof rejectionReason !== 'string' || rejectionReason.length > 300)) return sendJson(res, 400, { success: false, error: 'Rejection reason is invalid.' });
-      if (!['new', 'preparing', 'ready', 'done', 'rejected'].includes(nextState)) return sendJson(res, 400, { success: false, error: 'Invalid order state.' });
+      if (rejectionReason !== undefined && (typeof rejectionReason !== 'string' || rejectionReason.length > 300)) {
+        return sendJson(res, 400, { success: false, error: 'Rejection reason is invalid.' });
+      }
+      if (!['new', 'preparing', 'ready', 'done', 'rejected'].includes(nextState)) {
+        return sendJson(res, 400, { success: false, error: 'Invalid order state.' });
+      }
       const transition = validateOrderStatusTransition(foundOrder.state, nextState);
       if (!transition.valid) {
         return sendJson(res, 409, {
@@ -4947,7 +5030,6 @@ const server = http.createServer(async (req, res) => {
         });
       }
       const previousState = foundOrder.state;
-
       const stateLabelsAr = {
         new: 'طلب جديد',
         preparing: 'قيد التحضير',
@@ -4958,77 +5040,85 @@ const server = http.createServer(async (req, res) => {
 
       foundOrder.state = nextState || foundOrder.state;
       foundOrder.status = stateLabelsAr[nextState] || foundOrder.status;
-      if (rejectionReason) foundOrder.rejectionReason = rejectionReason;
+      if (nextState === 'rejected') {
+        const cleanReason = typeof rejectionReason === 'string' ? rejectionReason.trim() : '';
+        if (cleanReason) foundOrder.rejectionReason = cleanReason;
+        foundOrder.rejectedByUserId = permCtx?.sub || null;
+        foundOrder.rejectedByRole = permCtx?.role || null;
+        foundOrder.rejectedAt = new Date().toISOString();
+      } else if (nextState === 'done') {
+        foundOrder.handedOverByUserId = permCtx?.sub || null;
+        foundOrder.handedOverAt = new Date().toISOString();
+      }
 
       const statusOutboxSeq = await saveSingleOrderRecord(foundCafeId, foundOrder, { expectedState: previousState });
 
       try {
         if (nextState === 'rejected') {
-            const orderDate = foundOrder.date || String(foundOrder.createdAt || '').slice(0, 10) || new Date().toISOString().split('T')[0];
-            const orderTotal = Number(foundOrder.amount ?? foundOrder.total ?? 0);
-            const contracts = await prisma.$queryRawUnsafe(`
-              SELECT commission_bps, fixed_fee_per_order_piasters
-              FROM cafe_billing_contracts
-              WHERE cafe_id = $1 AND (effective_to IS NULL OR effective_to >= CURRENT_DATE)
-              ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1
-            `, foundCafeId);
-            const contract = contracts[0] || { commission_bps: 0, fixed_fee_per_order_piasters: 0n };
-            const fixedPiasters = BigInt(contract.fixed_fee_per_order_piasters ?? 0);
-            const effectiveBps = Number(contract.commission_bps ?? 0);
-            const commPiasters = BigInt(Math.round((orderTotal * (effectiveBps / 10000)) * 100));
-            const grossPiasters = BigInt(Math.round(orderTotal * 100));
-            await prisma.$executeRawUnsafe(`
-              UPDATE cafe_daily_stats
-              SET
-                orders_count = GREATEST(0, orders_count - 1),
-                gross_sales_piasters = GREATEST(0, gross_sales_piasters - $3),
-                commission_piasters = GREATEST(0, commission_piasters - $4),
-                fixed_fees_piasters = GREATEST(0, fixed_fees_piasters - $5)
-              WHERE cafe_id = $1 AND stat_date = $2::date
-            `, foundCafeId, orderDate, grossPiasters, commPiasters, fixedPiasters);
-            const rejectedItems = Array.isArray(foundOrder.itemsDetails) && foundOrder.itemsDetails.length > 0
-              ? foundOrder.itemsDetails
-              : await prisma.$queryRawUnsafe(
-                  `SELECT "productId", quantity, "unitPrice" FROM order_items WHERE "orderId" = $1 AND "productId" IS NOT NULL`,
-                  String(foundOrder.id),
-                ).catch(() => []);
-            await decrementProductDailyStats(prisma, foundCafeId, orderDate, rejectedItems);
-            // L3 Logic Fix: safely revert either earned stamp or redeemed loyalty stamps idempotently via ledger
-            const phoneVariants = foundOrder.customerPhone
-              ? customerPhoneLookupVariants(foundOrder.customerPhone)
-              : [];
-            const lookupPhones = phoneVariants.length
-              ? phoneVariants
-              : (foundOrder.customerPhone ? [String(foundOrder.customerPhone)] : []);
-            await prisma.$transaction(async (tx) => {
-              if (foundOrder.customerId) {
-                await tx.$executeRawUnsafe(`
-                  UPDATE customers
-                  SET
-                    "ordersCount" = GREATEST(0, COALESCE("ordersCount", 0) - 1),
-                    "totalSpent" = GREATEST(0, COALESCE("totalSpent", 0) - $3),
-                    "updatedAt" = NOW()
-                  WHERE "cafeId" = $1 AND id = $2
-                `, foundCafeId, String(foundOrder.customerId), orderTotal);
-              } else if (lookupPhones.length) {
-                await tx.$executeRawUnsafe(`
-                  UPDATE customers
-                  SET
-                    "ordersCount" = GREATEST(0, COALESCE("ordersCount", 0) - 1),
-                    "totalSpent" = GREATEST(0, COALESCE("totalSpent", 0) - $3),
-                    "updatedAt" = NOW()
-                  WHERE "cafeId" = $1 AND phone = ANY($2::text[])
-                `, foundCafeId, lookupPhones, orderTotal);
-              }
-              await revertLoyaltyOrderEffects(tx, {
-                cafeId: foundCafeId,
-                orderId: String(foundOrder.id),
-                customerId: foundOrder.customerId,
-                phoneVariants: lookupPhones,
-              });
+          const orderDate = foundOrder.date || String(foundOrder.createdAt || '').slice(0, 10) || new Date().toISOString().split('T')[0];
+          const orderTotal = Number(foundOrder.amount ?? foundOrder.total ?? 0);
+          const contracts = await prisma.$queryRawUnsafe(`
+            SELECT commission_bps, fixed_fee_per_order_piasters
+            FROM cafe_billing_contracts
+            WHERE cafe_id = $1 AND (effective_to IS NULL OR effective_to >= CURRENT_DATE)
+            ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1
+          `, foundCafeId);
+          const contract = contracts[0] || { commission_bps: 0, fixed_fee_per_order_piasters: 0n };
+          const fixedPiasters = BigInt(contract.fixed_fee_per_order_piasters ?? 0);
+          const effectiveBps = Number(contract.commission_bps ?? 0);
+          const commPiasters = BigInt(Math.round((orderTotal * (effectiveBps / 10000)) * 100));
+          const grossPiasters = BigInt(Math.round(orderTotal * 100));
+          await prisma.$executeRawUnsafe(`
+            UPDATE cafe_daily_stats
+            SET
+              orders_count = GREATEST(0, orders_count - 1),
+              gross_sales_piasters = GREATEST(0, gross_sales_piasters - $3),
+              commission_piasters = GREATEST(0, commission_piasters - $4),
+              fixed_fees_piasters = GREATEST(0, fixed_fees_piasters - $5)
+            WHERE cafe_id = $1 AND stat_date = $2::date
+          `, foundCafeId, orderDate, grossPiasters, commPiasters, fixedPiasters);
+          const rejectedItems = Array.isArray(foundOrder.itemsDetails) && foundOrder.itemsDetails.length > 0
+            ? foundOrder.itemsDetails
+            : await prisma.$queryRawUnsafe(
+                `SELECT "productId", quantity, "unitPrice" FROM order_items WHERE "orderId" = $1 AND "productId" IS NOT NULL`,
+                String(foundOrder.id),
+              ).catch(() => []);
+          await decrementProductDailyStats(prisma, foundCafeId, orderDate, rejectedItems);
+          const phoneVariants = foundOrder.customerPhone
+            ? customerPhoneLookupVariants(foundOrder.customerPhone)
+            : [];
+          const lookupPhones = phoneVariants.length
+            ? phoneVariants
+            : (foundOrder.customerPhone ? [String(foundOrder.customerPhone)] : []);
+          await prisma.$transaction(async (tx) => {
+            if (foundOrder.customerId) {
+              await tx.$executeRawUnsafe(`
+                UPDATE customers
+                SET
+                  "ordersCount" = GREATEST(0, COALESCE("ordersCount", 0) - 1),
+                  "totalSpent" = GREATEST(0, COALESCE("totalSpent", 0) - $3),
+                  "updatedAt" = NOW()
+                WHERE "cafeId" = $1 AND id = $2
+              `, foundCafeId, String(foundOrder.customerId), orderTotal);
+            } else if (lookupPhones.length) {
+              await tx.$executeRawUnsafe(`
+                UPDATE customers
+                SET
+                  "ordersCount" = GREATEST(0, COALESCE("ordersCount", 0) - 1),
+                  "totalSpent" = GREATEST(0, COALESCE("totalSpent", 0) - $3),
+                  "updatedAt" = NOW()
+                WHERE "cafeId" = $1 AND phone = ANY($2::text[])
+              `, foundCafeId, lookupPhones, orderTotal);
+            }
+            await revertLoyaltyOrderEffects(tx, {
+              cafeId: foundCafeId,
+              orderId: String(foundOrder.id),
+              customerId: foundOrder.customerId,
+              phoneVariants: lookupPhones,
             });
-          }
-        } catch (err) { console.error('Failed to update rejected order daily totals:', err.message); }
+          });
+        }
+      } catch (err) { console.error('Failed to update rejected order daily totals:', err.message); }
 
       if (previousState === 'new' || nextState === 'new' || nextState === 'done' || nextState === 'rejected') {
         await invalidateCafeReportsCache(foundCafeId);
@@ -5052,6 +5142,151 @@ const server = http.createServer(async (req, res) => {
       });
 
       return sendJson(res, 200, { success: true, data: foundOrder });
+    }
+
+    // GET /api/barista/orders/today - today's orders for the authenticated barista/staff cafe only
+    if (pathname === '/api/barista/orders/today' && method === 'GET') {
+      const ownerSession = getOwnerSession(req);
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
+      }
+      const permCtx = await requireCafePermission(req, res, ownerSession.cafeId, 'orders');
+      if (!permCtx) return;
+      res.setHeader('Cache-Control', 'private, no-store');
+      const { orders, totalCount, newOrdersCount } = await loadCafeOrdersFromPostgres(prisma, ownerSession.cafeId, {
+        period: 'today',
+        limit: 200,
+        offset: 0,
+      });
+      return sendJson(res, 200, { success: true, data: orders, totalCount, newOrdersCount });
+    }
+
+    // POST /api/barista/orders/:orderId/(accept|ready|reject|handover)
+    const baristaOrderActionMatch = pathname.match(/^\/api\/barista\/orders\/([#a-zA-Z0-9_-]+)\/(accept|ready|reject|handover)$/);
+    if (baristaOrderActionMatch && method === 'POST') {
+      const orderId = decodeURIComponent(baristaOrderActionMatch[1]);
+      const action = baristaOrderActionMatch[2];
+      const ownerSession = getOwnerSession(req);
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
+      }
+      const permCtx = await requireCafePermission(req, res, ownerSession.cafeId, 'orders');
+      if (!permCtx) return;
+      const body = await parseJsonBody(req);
+      if (hasImmutableOrderFieldMutation(body)) {
+        return sendJson(res, 409, {
+          success: false,
+          code: 'immutable_order_fields',
+          error: 'Order fulfilment, payment type, and self-collect fields are immutable after creation.',
+        });
+      }
+      if (action === 'reject') {
+        const reason = typeof body.rejectionReason === 'string' ? body.rejectionReason.trim() : '';
+        if (reason.length < 2 || reason.length > 300) {
+          return sendJson(res, 400, { success: false, error: 'Rejection reason is required (2-300 characters).' });
+        }
+        return executeOrderStatusTransition(req, res, ownerSession.cafeId, orderId, 'rejected', reason, permCtx);
+      }
+      const stateByAction = { accept: 'preparing', ready: 'ready', handover: 'done' };
+      return executeOrderStatusTransition(req, res, ownerSession.cafeId, orderId, stateByAction[action], undefined, permCtx);
+    }
+
+    // PATCH /api/orders/:orderId/customer-phone - owner or barista updates order customer phone with audit
+    const orderCustomerPhoneMatch = pathname.match(/^\/api\/orders\/([#a-zA-Z0-9_-]+)\/customer-phone$/);
+    if (orderCustomerPhoneMatch && (method === 'PATCH' || method === 'PUT')) {
+      const orderId = decodeURIComponent(orderCustomerPhoneMatch[1]);
+      const ownerSession = getOwnerSession(req);
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
+      }
+      const foundCafeId = ownerSession.cafeId;
+      const permCtx = await requireCafePermission(req, res, foundCafeId, 'orders');
+      if (!permCtx) return;
+      const body = await parseJsonBody(req);
+      const rawPhone = body?.customerPhone ?? body?.phone ?? '';
+      const canonicalPhone = canonicalizeEgyptianPhone(rawPhone);
+      if (!canonicalPhone) {
+        return sendJson(res, 400, { success: false, error: 'رقم الموبايل غير صالح.' });
+      }
+      const foundOrder = await loadOrderForCafe(foundCafeId, orderId);
+      if (!foundOrder) return sendJson(res, 404, { success: false, error: `Order ${orderId} not found` });
+
+      const updatedAtIso = new Date().toISOString();
+      foundOrder.customerPhone = canonicalPhone;
+      foundOrder.customerPhoneUpdatedByUserId = permCtx.sub;
+      foundOrder.customerPhoneUpdatedByRole = permCtx.role;
+      foundOrder.customerPhoneUpdatedAt = updatedAtIso;
+
+      const recordId = `${foundCafeId}:${String(foundOrder.id)}`;
+      const stablePosition = Number.isFinite(Date.parse(foundOrder?.createdAt)) ? -Date.parse(foundOrder.createdAt) : 0;
+      const payload = { position: stablePosition, value: JSON.parse(JSON.stringify(foundOrder)) };
+
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(
+          `UPDATE orders
+           SET "customerPhone" = $1,
+               customer_phone_updated_by_user_id = $2,
+               customer_phone_updated_by_role = $3,
+               customer_phone_updated_at = $4::timestamptz,
+               "updatedAt" = NOW()
+           WHERE id = $5 AND "cafeId" = $6`,
+          canonicalPhone,
+          permCtx.sub,
+          permCtx.role,
+          updatedAtIso,
+          String(foundOrder.id),
+          String(foundCafeId),
+        );
+        await tx.runtimeRecord.upsert({
+          where: { collection_recordId: { collection: 'orders', recordId } },
+          create: { collection: 'orders', recordId, payload, updatedAt: new Date() },
+          update: { payload, updatedAt: new Date() },
+        });
+      });
+
+      return sendJson(res, 200, { success: true, data: foundOrder });
+    }
+
+    // PATCH /api/orders/:orderId - reject immutable fulfilment/payment mutations
+    const orderDirectPatchMatch = pathname.match(/^\/api\/orders\/([#a-zA-Z0-9_-]+)$/);
+    if (orderDirectPatchMatch && (method === 'PATCH' || method === 'PUT')) {
+      const ownerSession = getOwnerSession(req);
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
+      }
+      const permCtx = await requireCafePermission(req, res, ownerSession.cafeId, 'orders');
+      if (!permCtx) return;
+      const body = await parseJsonBody(req);
+      if (hasImmutableOrderFieldMutation(body)) {
+        return sendJson(res, 409, {
+          success: false,
+          code: 'immutable_order_fields',
+          error: 'Order fulfilment, payment type, and self-collect fields are immutable after creation.',
+        });
+      }
+      return sendJson(res, 400, { success: false, error: 'No mutable fields provided.' });
+    }
+
+    // PATCH /api/orders/:orderId/status
+    const orderStatusMatch = pathname.match(/^\/api\/orders\/([#a-zA-Z0-9_-]+)\/status$/);
+    if (orderStatusMatch && (method === 'PATCH' || method === 'PUT')) {
+      const orderId = decodeURIComponent(orderStatusMatch[1]);
+      const ownerSession = getOwnerSession(req);
+      if (!ownerSession || !['cafe_owner', 'barista', 'cafe_staff'].includes(ownerSession.role) || !ownerSession.cafeId) {
+        return sendJson(res, ownerSession ? 403 : 401, { success: false, error: 'Cafe authentication is required.' });
+      }
+      const foundCafeId = ownerSession.cafeId;
+      const permCtx = await requireCafePermission(req, res, foundCafeId, 'orders');
+      if (!permCtx) return;
+      const body = await parseJsonBody(req);
+      if (hasImmutableOrderFieldMutation(body)) {
+        return sendJson(res, 409, {
+          success: false,
+          code: 'immutable_order_fields',
+          error: 'Order fulfilment, payment type, and self-collect fields are immutable after creation.',
+        });
+      }
+      return executeOrderStatusTransition(req, res, foundCafeId, orderId, body.state, body.rejectionReason, permCtx);
     }
 
     // POST /api/orders/:orderId/confirm - Customer or cafe confirms handoff.

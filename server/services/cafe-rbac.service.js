@@ -75,7 +75,15 @@ export async function loadCafeOrdersFromPostgres(
   const [orderRows, orderCounts, newOrderCounts] = await Promise.all([
     prisma.$queryRawUnsafe(
       `SELECT o.id, o."cafeId", o."customerName", o."customerPhone", o."customerNotes", o.total,
-              o.subtotal, o.discount, o."orderType", o."paymentMethod", o.status, o."createdAt",
+              o.subtotal, o.discount, o."orderType", o."paymentMethod",
+              o.fulfilment_type AS "fulfilmentType", o.payment_type AS "paymentType", o.self_collect AS "selfCollect",
+              o.rejected_by_user_id AS "rejectedByUserId", o.rejected_by_role AS "rejectedByRole",
+              o.rejected_at AS "rejectedAt", o.rejection_reason AS "rejectionReason",
+              o.handed_over_by_user_id AS "handedOverByUserId", o.handed_over_at AS "handedOverAt",
+              o.customer_phone_updated_by_user_id AS "customerPhoneUpdatedByUserId",
+              o.customer_phone_updated_by_role AS "customerPhoneUpdatedByRole",
+              o.customer_phone_updated_at AS "customerPhoneUpdatedAt",
+              o.status, o."createdAt",
               oi.items_summary AS "itemsSummary"
        FROM orders o
        LEFT JOIN LATERAL (
@@ -123,6 +131,18 @@ export async function loadCafeOrdersFromPostgres(
     discount: Number(row.discount || 0),
     orderType: row.orderType,
     paymentMethod: row.paymentMethod,
+    fulfilmentType: row.fulfilmentType || (row.orderType === 'delivery' ? 'delivery' : 'in_cafe'),
+    paymentType: row.paymentType || 'cash',
+    selfCollect: row.selfCollect !== undefined ? Boolean(row.selfCollect) : row.orderType !== 'delivery',
+    rejectedByUserId: row.rejectedByUserId || null,
+    rejectedByRole: row.rejectedByRole || null,
+    rejectedAt: row.rejectedAt || null,
+    rejectionReason: row.rejectionReason || null,
+    handedOverByUserId: row.handedOverByUserId || null,
+    handedOverAt: row.handedOverAt || null,
+    customerPhoneUpdatedByUserId: row.customerPhoneUpdatedByUserId || null,
+    customerPhoneUpdatedByRole: row.customerPhoneUpdatedByRole || null,
+    customerPhoneUpdatedAt: row.customerPhoneUpdatedAt || null,
     state: row.status,
     status: stateLabelsAr[row.status] || row.status,
     createdAt: row.createdAt,
