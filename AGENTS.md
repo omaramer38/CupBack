@@ -23,7 +23,7 @@ Every feature, endpoint, query, and UI change across `server/`, `cafe_owner_web/
 - Single canonical phone format (`20...` via `normalizePhone()` / `canonicalizeEgyptianPhone()`) across `customers.phone`, `orders."customerPhone"`, `customer_accounts.phone_number`, and `platform_customer_blocks.phone_key`. Compare stored phone columns directly with equality predicates; never compute `right(regexp_replace(...))` on read.
 - Expected 4xx client errors log a single-line structured warning with no stack trace; keep stack traces for 5xx errors only.
 - PostgreSQL is the sole storage driver (`STORAGE_DRIVER=postgres`); no JSON or in-memory storage fallback.
-- Distributed locks (`acquireDistributedOrderLock`) must coalesce connection setup and never double-grant across Redis and memory fallback.
+- Distributed locks (`acquireDistributedOrderLock`) must use Redis only and fail closed with `503` when Redis is unavailable; no in-memory lock fallback.
 
 ## 5. Definition of Done
 - Full server test suite (`npm --prefix server test`) must pass with **live PostgreSQL** and **live Redis** (`0` failures, `0` skipped) before considering a task done.

@@ -4216,6 +4216,12 @@ const server = http.createServer(async (req, res) => {
         ? `customer:${customer.id}`
         : `pos:${targetCafeId}:${idempotencyKey}`;
       const orderLock = await acquireDistributedOrderLock(orderLockKey, 15_000);
+      if (orderLock.unavailable) {
+        return sendJson(res, 503, {
+          success: false,
+          error: 'الخدمة غير متاحة مؤقتاً لتأكيد الطلبات، يرجى المحاولة بعد لحظات.',
+        });
+      }
       if (!orderLock.acquired) {
         const retryCached = await getCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey);
         if (retryCached) {

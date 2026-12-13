@@ -150,4 +150,9 @@ test('distributed order lock serializes rapid 4x taps and idempotency cache retu
   await setCachedOrderIdempotencyResult('cust:test_1', 'idem_key_1234567890', sampleOrder, 60);
   const cached = await getCachedOrderIdempotencyResult('cust:test_1', 'idem_key_1234567890');
   assert.deepEqual(cached, sampleOrder);
+
+  assert.match(
+    await fs.promises.readFile(new URL('../index.js', import.meta.url), 'utf8'),
+    /if\s*\(orderLock\.unavailable\)\s*\{\s*return sendJson\(res,\s*503/,
+  );
 });

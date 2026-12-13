@@ -43,7 +43,7 @@ async function ensureConnection() {
             if (client.status === 'wait') {
               await Promise.race([
                 client.connect(),
-                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis connection timed out.')), 250); timer.unref?.(); }),
+                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis connection timed out.')), 1000); timer.unref?.(); }),
               ]);
             } else if (client.status === 'connecting') {
               await new Promise((resolve, reject) => {
@@ -55,7 +55,7 @@ async function ensureConnection() {
                   client.off('error', onError);
                   client.off('end', onError);
                 };
-                timer = setTimeout(() => { cleanup(); reject(new Error('Redis connection timed out.')); }, 250);
+                timer = setTimeout(() => { cleanup(); reject(new Error('Redis connection timed out.')); }, 1000);
                 timer.unref?.();
                 client.once('ready', onReady);
                 client.once('error', onError);
@@ -225,7 +225,6 @@ export async function refundSlidingWindowDeviceBudget(zkey, members = []) {
 }
 
 const MAX_MEMORY_IDEMPOTENCY_ENTRIES = 1000;
-const memoryOrderLocks = new Map();
 const memoryIdempotencyCache = new Map();
 
 export async function acquireDistributedOrderLock(lockKey, ttlMs = 15_000) {
@@ -235,30 +234,14 @@ export async function acquireDistributedOrderLock(lockKey, ttlMs = 15_000) {
   try {
     const client = await ensureConnection();
     const ok = await client.set(fullKey, token, 'PX', safeTtl, 'NX');
-    return { acquired: ok === 'OK', token, source: 'redis', fullKey };
+    return { acquired: ok === 'OK', unavailable: false, token, source: 'redis', fullKey };
   } catch {
-    const now = Date.now();
-    const existing = memoryOrderLocks.get(fullKey);
-    if (existing && existing.expiresAt > now) {
-      return { acquired: false, token: null, source: 'memory', fullKey };
-    }
-    if (memoryOrderLocks.size > 5000) {
-      for (const [k, v] of memoryOrderLocks) {
-        if (v.expiresAt <= now) memoryOrderLocks.delete(k);
-      }
-    }
-    memoryOrderLocks.set(fullKey, { token, expiresAt: now + safeTtl });
-    return { acquired: true, token, source: 'memory', fullKey };
+    return { acquired: false, unavailable: true, token: null, source: 'redis', fullKey };
   }
 }
 
 export async function releaseDistributedOrderLock(lockHandle) {
   if (!lockHandle?.acquired || !lockHandle.fullKey || !lockHandle.token) return;
-  if (lockHandle.source === 'memory') {
-    const current = memoryOrderLocks.get(lockHandle.fullKey);
-    if (current?.token === lockHandle.token) memoryOrderLocks.delete(lockHandle.fullKey);
-    return;
-  }
   try {
     const client = await ensureConnection();
     await client.eval(
