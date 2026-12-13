@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { hashPassword } from '../auth/security.js';
+import { hashPassword, isKnownInsecurePassword } from '../auth/security.js';
 import { canonicalizeEgyptianPhone } from './phone-normalization.service.js';
 
 export const STAFF_PERMISSIONS_CATALOG = [
@@ -382,12 +382,31 @@ export async function createOrInviteCafeStaff(prisma, cafeId, payload = {}, acto
       isActive ? 'active' : 'active',
     );
   } else {
-    await prisma.$executeRawUnsafe(
-      `UPDATE users SET full_name = $1, email = COALESCE($2, email), updated_at = NOW() WHERE id = $3`,
-      name,
-      email,
-      userId,
-    );
+    if (typeof payload.password === 'string' && payload.password.length > 0) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE users SET full_name = $1, email = COALESCE($2, email), password_hash = $3, updated_at = NOW() WHERE id = $4`,
+        name,
+        email,
+        passwordHash,
+        userId,
+      );
+    } else {
+      await prisma.$executeRawUnsafe(
+        `UPDATE users SET full_name = $1, email = COALESCE($2, email), updated_at = NOW() WHERE id = $3`,
+        name,
+        email,
+        userId,
+      );
+    }
+  }
+
+  const otherCafeStaff = await prisma.$queryRawUnsafe(
+    `SELECT cafe_id AS "cafeId" FROM cafe_staff WHERE user_id = $1 AND cafe_id <> $2 AND deleted_at IS NULL LIMIT 1`,
+    userId,
+    String(cafeId),
+  );
+  if (otherCafeStaff[0]) {
+    return { statusCode: 409, error: 'هذا الموظف مسجل بالفعل في كافيه آخر. ينتمي الباريستا لكافيه واحد فقط.' };
   }
 
   const existingStaff = await prisma.$queryRawUnsafe(
@@ -532,13 +551,32 @@ export async function updateCafeStaff(prisma, cafeId, staffId, payload = {}, act
   const nextStatus = payload.status && ALLOWED_STATUSES.has(payload.status) ? payload.status : current.status;
   const nextIsActive = nextStatus === 'active';
 
-  await prisma.$executeRawUnsafe(
-    `UPDATE users SET full_name = $1, phone_number = $2, email = $3, updated_at = NOW() WHERE id = $4`,
-    nextName,
-    nextPhone,
-    nextEmail,
-    current.user_id,
-  );
+  let nextPasswordHash = null;
+  if (payload.password !== undefined && payload.password !== null && String(payload.password).length > 0) {
+    if (typeof payload.password !== 'string' || payload.password.length < 12 || payload.password.length > 256 || isKnownInsecurePassword(payload.password)) {
+      return { statusCode: 400, error: 'كلمة مرور الموظف يجب أن تكون بين 12 و256 حرفاً وآمنة.' };
+    }
+    nextPasswordHash = await hashPassword(payload.password);
+  }
+
+  if (nextPasswordHash) {
+    await prisma.$executeRawUnsafe(
+      `UPDATE users SET full_name = $1, phone_number = $2, email = $3, password_hash = $4, updated_at = NOW() WHERE id = $5`,
+      nextName,
+      nextPhone,
+      nextEmail,
+      nextPasswordHash,
+      current.user_id,
+    );
+  } else {
+    await prisma.$executeRawUnsafe(
+      `UPDATE users SET full_name = $1, phone_number = $2, email = $3, updated_at = NOW() WHERE id = $4`,
+      nextName,
+      nextPhone,
+      nextEmail,
+      current.user_id,
+    );
+  }
 
   await prisma.$executeRawUnsafe(
     `UPDATE cafe_staff

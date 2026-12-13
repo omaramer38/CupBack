@@ -114,8 +114,8 @@ export function verifyOwnerSession(token, nowSeconds = Math.floor(Date.now() / 1
       !timingSafeEqual(actualSignature, expectedSignature)) return null;
   try {
     const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
-    if (!payload.sub || !['cafe_owner', 'cafe_staff', 'platform_admin'].includes(payload.role) ||
-        (['cafe_owner', 'cafe_staff'].includes(payload.role) && !payload.cafeId) ||
+    if (!payload.sub || !['cafe_owner', 'barista', 'cafe_staff', 'platform_admin'].includes(payload.role) ||
+        (['cafe_owner', 'barista', 'cafe_staff'].includes(payload.role) && !payload.cafeId) ||
         !Number.isInteger(payload.exp) || payload.exp <= nowSeconds) return null;
     return payload;
   } catch {

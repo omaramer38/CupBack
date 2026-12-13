@@ -29,7 +29,7 @@ export function resolveCafeRoutePermission(subPath, method, requiresCafeOwnerAut
 
 export function canAccessCafeReviews(permCtx) {
   if (!permCtx) return false;
-  if (permCtx.role !== 'cafe_staff') return true;
+  if (permCtx.role !== 'cafe_staff' && permCtx.role !== 'barista') return true;
   return permCtx.roleKey === 'cafe_manager' || (permCtx.permissions || []).includes('customers');
 }
 

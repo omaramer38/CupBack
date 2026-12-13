@@ -25,6 +25,7 @@ import { PrismaCustomerAuthRepository } from './services/customer-auth.repositor
 import { CustomerAuthError, CustomerAuthService } from './services/customer-auth.service.js';
 import { createSmsProvider } from './services/sms/sms-provider.factory.js';
 import { validateEnvironment } from './config/environment.js';
+import { canonicalizeEgyptianPhone } from './services/phone-normalization.service.js';
 import { createHealthService } from './services/health.service.js';
 import { installConsoleLogRedaction, sanitizeLogMessage } from './services/log-sanitizer.service.js';
 import {
@@ -285,8 +286,15 @@ async function getCafeAccessBlockReason(cafeId, accountId, role) {
 async function requireCafeOwner(req, res, cafeId) {
   const session = getOwnerSession(req);
   if (!session) { sendJson(res, 401, { success: false, error: 'تسجيل دخول صاحب الكافيه مطلوب.' }); return null; }
-  if (!['cafe_owner', 'cafe_staff'].includes(session.role)) { sendJson(res, 403, { success: false, error: 'هذا الإجراء خاص بإدارة الكافيه.' }); return null; }
+  if (!['cafe_owner', 'barista', 'cafe_staff'].includes(session.role)) { sendJson(res, 403, { success: false, error: 'هذا الإجراء خاص بإدارة الكافيه.' }); return null; }
   if (session.cafeId !== cafeId) { sendJson(res, 403, { success: false, error: 'غير مصرح بإدارة هذا الكافيه.' }); return null; }
+  if (session.role === 'barista' || session.role === 'cafe_staff') {
+    const authCtx = await getStaffAuthContext(prisma, session.sub, cafeId);
+    if (!authCtx) {
+      sendJson(res, 401, { success: false, error: 'حساب الموظف غير نشط أو تم إيقافه.' });
+      return null;
+    }
+  }
   const blockReason = await getCafeAccessBlockReason(cafeId, session.sub, session.role);
   if (blockReason) { sendJson(res, 403, { success: false, error: blockReason }); return null; }
   return session;
@@ -2144,14 +2152,16 @@ const server = http.createServer(async (req, res) => {
           account = null;
         }
         if (!account && phone) {
+          const staffPhoneCandidates = [...new Set([phone, canonicalizeEgyptianPhone(body.phone)].filter(Boolean))];
           const staffRows = await prisma.$queryRawUnsafe(
             `SELECT u.id, u.full_name AS "displayName", u.password_hash AS "passwordHash",
                     u.status, s.cafe_id AS "cafeId", s.role_title AS "roleTitle", s.is_active AS "isActive"
              FROM users u
              JOIN cafe_staff s ON s.user_id = u.id
-             WHERE u.phone_number = $1
+             WHERE u.phone_number = ANY($1::text[])
+               AND s.deleted_at IS NULL
              LIMIT 1`,
-            phone,
+            staffPhoneCandidates,
           );
           const staff = staffRows[0] || null;
           if (staff && staff.isActive && staff.status === 'active' && !isKnownInsecurePassword(body.password)) {
@@ -2167,7 +2177,7 @@ const server = http.createServer(async (req, res) => {
                   roleLabel: authCtx.roleTitle,
                   permissions: authCtx.permissions,
                 };
-                accountRole = 'cafe_staff';
+                accountRole = authCtx.roleKey === 'barista' ? 'barista' : 'cafe_staff';
               }
             }
           }
@@ -2321,12 +2331,80 @@ const server = http.createServer(async (req, res) => {
       const handled = await handlePlatformRoute(req, res, pathname, method, body, session, sendJson, broadcastPlatformEvent);
       if (handled !== null) return;
     }
-    if (pathname === '/api/owner/session' && method === 'GET') {
+    if (pathname === '/api/barista/login' && method === 'POST') {
+      if (!await allowRate(req, 'barista-login', 8, 15 * 60 * 1000)) return sendJson(res, 429, { success: false, error: 'محاولات كثيرة. حاول بعد قليل.' });
+      const body = await parseJsonBody(req);
+      const phone = normalizeOwnerPhone(body.phone);
+      if (phone && !await allowRate(req, `barista-login-account:${phone}`, 5, 15 * 60 * 1000)) return sendJson(res, 429, { success: false, error: 'محاولات كثيرة لهذا الحساب. حاول بعد قليل.' });
+
+      let account = null;
+      try {
+        const staffPhoneCandidates = [...new Set([phone, canonicalizeEgyptianPhone(body.phone)].filter(Boolean))];
+        const staffRows = staffPhoneCandidates.length
+          ? await prisma.$queryRawUnsafe(
+            `SELECT u.id, u.full_name AS "displayName", u.password_hash AS "passwordHash",
+                    u.status, s.cafe_id AS "cafeId", s.role_title AS "roleTitle", s.is_active AS "isActive"
+             FROM users u
+             JOIN cafe_staff s ON s.user_id = u.id
+             WHERE u.phone_number = ANY($1::text[])
+               AND s.deleted_at IS NULL
+             LIMIT 1`,
+            staffPhoneCandidates,
+          )
+          : [];
+        const staff = staffRows[0] || null;
+        if (staff && staff.isActive && staff.status === 'active' && !isKnownInsecurePassword(body.password)) {
+          const valid = await verifyPassword(body.password, staff.passwordHash);
+          if (valid) {
+            const authCtx = await getStaffAuthContext(prisma, staff.id, staff.cafeId);
+            if (authCtx) {
+              account = {
+                id: staff.id,
+                cafeId: staff.cafeId,
+                displayName: staff.displayName,
+                roleKey: authCtx.roleKey,
+                roleLabel: authCtx.roleTitle,
+                permissions: authCtx.permissions,
+              };
+            }
+          }
+        }
+      } catch {
+        account = null;
+      }
+
+      if (!account) return sendJson(res, 401, { success: false, error: 'رقم الهاتف أو كلمة المرور غير صحيحة.' });
+
+      const suspended = await prisma.$queryRawUnsafe(
+        `SELECT 1 FROM cafe_suspensions WHERE cafe_id = $1 AND lifted_at IS NULL LIMIT 1`,
+        account.cafeId,
+      ).catch(() => []);
+      if (suspended.length > 0) {
+        return sendJson(res, 403, { success: false, error: 'تم إيقاف هذا الكافيه مؤقتاً من إدارة المنصة.' });
+      }
+
+      const role = account.roleKey === 'barista' ? 'barista' : 'cafe_staff';
+      const token = createOwnerSession({ id: account.id, cafeId: account.cafeId, role, displayName: account.displayName });
+      res.setHeader('Set-Cookie', `${OWNER_COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${OWNER_SESSION_MAX_AGE}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
+      return sendJson(res, 200, {
+        success: true,
+        data: {
+          token,
+          cafeId: account.cafeId,
+          role,
+          roleKey: account.roleKey,
+          roleLabel: account.roleLabel || 'باريستا',
+          permissions: account.permissions || [],
+          name: account.displayName,
+        },
+      });
+    }
+    if ((pathname === '/api/owner/session' || pathname === '/api/barista/session') && method === 'GET') {
       const session = getOwnerSession(req);
-      if (!session || !['cafe_owner', 'cafe_staff'].includes(session.role)) {
+      if (!session || !['cafe_owner', 'barista', 'cafe_staff'].includes(session.role)) {
         return sendJson(res, 401, { success: false, error: 'غير مسجل الدخول.' });
       }
-      if (session.role === 'cafe_staff') {
+      if (session.role === 'barista' || session.role === 'cafe_staff') {
         const authCtx = await getStaffAuthContext(prisma, session.sub, session.cafeId);
         if (!authCtx) {
           return sendJson(res, 401, { success: false, error: 'تم إيقاف الحساب أو انتهت صلاحيته.' });
@@ -2336,12 +2414,15 @@ const server = http.createServer(async (req, res) => {
           data: {
             cafeId: authCtx.cafeId,
             name: authCtx.displayName || session.name,
-            role: 'cafe_staff',
+            role: authCtx.roleKey === 'barista' ? 'barista' : 'cafe_staff',
             roleKey: authCtx.roleKey,
             roleLabel: authCtx.roleTitle,
             permissions: authCtx.permissions,
           },
         });
+      }
+      if (pathname === '/api/barista/session') {
+        return sendJson(res, 403, { success: false, error: 'هذا المسار مخصص لحسابات طاقم العمل فقط.' });
       }
       return sendJson(res, 200, {
         success: true,
@@ -2469,7 +2550,14 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/events') {
       if (!await allowRate(req, 'sse-connect-ip', 200, 60_000)) return sendJson(res, 429, { success: false, error: 'Too many event stream connections.' });
       if (sseClients.size >= MAX_SSE_CLIENTS) return sendJson(res, 503, { success: false, error: 'Live update capacity reached. Retry shortly.' });
-      let eventStreamAccess = authorizeOwnerEventStream(getOwnerSession(req));
+      const ownerSession = getOwnerSession(req);
+      let eventStreamAccess = authorizeOwnerEventStream(ownerSession);
+      if (eventStreamAccess.status === 200 && (ownerSession?.role === 'barista' || ownerSession?.role === 'cafe_staff')) {
+        const activeStaff = await getStaffAuthContext(prisma, ownerSession.sub, ownerSession.cafeId);
+        if (!activeStaff) {
+          eventStreamAccess = { status: 401, context: null };
+        }
+      }
       if (eventStreamAccess.status !== 200) {
         const customer = await getCustomerFromRequest(req, customerAuthService);
         eventStreamAccess = authorizeCustomerEventStream(customer);
@@ -3746,7 +3834,7 @@ const server = http.createServer(async (req, res) => {
       if (subPath === 'staff' && method === 'GET') {
         const permCtx = await requireCafePermission(req, res, cafeId, null);
         if (!permCtx) return;
-        if (permCtx.role === 'cafe_staff' && permCtx.roleKey !== 'cafe_manager' && !permCtx.permissions.includes('payroll')) {
+        if (['cafe_staff', 'barista'].includes(permCtx.role) && permCtx.roleKey !== 'cafe_manager' && !permCtx.permissions.includes('payroll')) {
           return sendJson(res, 403, { success: false, error: 'عرض فريق العمل متاح للمالك أو مدير الفرع فقط.' });
         }
         res.setHeader('Cache-Control', 'private, no-store');
@@ -3816,11 +3904,46 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true, data: result });
       }
 
+      const staffRevokeMatch = subPath.match(/^staff\/([^/]+)\/revoke$/);
+      if (staffRevokeMatch && method === 'POST') {
+        const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
+        if (!permCtx) return;
+        let staffId = staffRevokeMatch[1];
+        try { staffId = decodeURIComponent(staffId); } catch (_) {}
+        const result = await updateCafeStaff(prisma, cafeId, staffId, { status: 'suspended' }, {
+          userId: permCtx.sub,
+          ipAddress: req.socket?.remoteAddress || null,
+          userAgent: req.headers['user-agent'] || null,
+        });
+        if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
+        await emitRealtimeEvent(
+          { cafeId, action: 'staff_updated', staff: result.staff },
+          { eventType: 'staff.updated', aggregateId: staffId },
+        );
+        return sendJson(res, 200, { success: true, data: result.staff });
+      }
+
+      const staffPasswordMatch = subPath.match(/^staff\/([^/]+)\/password$/);
+      if (staffPasswordMatch && (method === 'POST' || method === 'PATCH' || method === 'PUT')) {
+        const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
+        if (!permCtx) return;
+        let staffId = staffPasswordMatch[1];
+        try { staffId = decodeURIComponent(staffId); } catch (_) {}
+        const body = await parseJsonBody(req);
+        const result = await updateCafeStaff(prisma, cafeId, staffId, { password: body?.password }, {
+          userId: permCtx.sub,
+          ipAddress: req.socket?.remoteAddress || null,
+          userAgent: req.headers['user-agent'] || null,
+        });
+        if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
+        return sendJson(res, 200, { success: true, data: result.staff });
+      }
+
       const staffActivityMatch = subPath.match(/^staff\/([^/]+)\/activity$/);
       if (staffActivityMatch && method === 'GET') {
         const permCtx = await requireCafePermission(req, res, cafeId, null);
         if (!permCtx) return;
-        if (permCtx.role === 'cafe_staff' && permCtx.roleKey !== 'cafe_manager') {
+        if (['cafe_staff', 'barista'].includes(permCtx.role) && permCtx.roleKey !== 'cafe_manager') {
           return sendJson(res, 403, { success: false, error: 'سجل نشاط الفريق متاح للمالك أو مدير الفرع فقط.' });
         }
         res.setHeader('Cache-Control', 'private, no-store');

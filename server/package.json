@@ -21,7 +21,8 @@
     "accounts:seed": "node scripts/seed-accounts.js",
     "accounts:fresh-test": "node scripts/create-fresh-test-users.js",
     "worker": "node --env-file=.env jobs/worker.js",
-    "test": "node --test test/*.test.js"
+    "test": "node scripts/run-tests.mjs",
+    "test:reproducible": "node scripts/run-tests.mjs"
   },
   "keywords": [
     "cupback",
