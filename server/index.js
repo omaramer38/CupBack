@@ -1201,9 +1201,9 @@ async function persistNewOrderAtomically(cafeId, order, {
       `INSERT INTO orders (
         id, "cafeId", "customerName", "customerPhone", "customerNotes", total, subtotal,
         discount, "offerId", "offerCode", "idempotencyKey", "orderType", "paymentMethod",
-        fulfilment_type, payment_type, self_collect,
+        fulfilment_type, payment_type, self_collect, commission_bps,
         status, loyalty_program_id, loyalty_stamps_redeemed, "createdAt", "updatedAt"
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::timestamp,$20::timestamp)`,
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::timestamp,$21::timestamp)`,
       order.id, cafeId, order.customerName, order.customerPhone || null, order.customerNotes || null,
       Number(order.amount || 0), Number(order.subtotal || 0), Number(order.discount || 0),
       order.offerId || '', order.offerCode || '', order.idempotencyKey || null,
@@ -1211,6 +1211,7 @@ async function persistNewOrderAtomically(cafeId, order, {
       order.fulfilmentType || 'in_cafe',
       order.paymentType || 'cash',
       order.selfCollect !== undefined ? Boolean(order.selfCollect) : true,
+      Number.isInteger(order.commissionBps) ? order.commissionBps : 800,
       order.state || 'new',
       loyaltyRedemption?.program?.id || null,
       redeemedLoyaltyInfo ? Number(redeemedLoyaltyInfo.redeemedStamps || 0) : 0,
@@ -2321,7 +2322,66 @@ const server = http.createServer(async (req, res) => {
         `${OWNER_COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${OWNER_SESSION_MAX_AGE}${secureFlag}`,
         `cupback_csrf=${csrfToken}; SameSite=Lax; Path=/; Max-Age=${OWNER_SESSION_MAX_AGE}${secureFlag}`,
       ]);
-      return sendJson(res, 200, { success: true, data: { role: 'platform_admin', name: account.displayName, email: account.email, csrfToken } });
+      return sendJson(res, 200, { success: true, data: { role: 'platform_admin', name: account.displayName, email: account.email, csrfToken, token } });
+    }
+    if (pathname === '/api/platform/commission' && (method === 'GET' || method === 'PUT' || method === 'PATCH')) {
+      const session = getOwnerSession(req);
+      if (!session) return sendJson(res, 401, { success: false, error: 'تسجيل دخول مالك المنصة مطلوب.' });
+      if (session.role !== 'platform_admin') {
+        return sendJson(res, 403, { success: false, error: 'تعديل نسبة العمولة متاح لإدارة المنصة فقط.' });
+      }
+      const admin = await getVerifiedPlatformAdmin(session);
+      if (!admin) return sendJson(res, 401, { success: false, error: 'جلسة المنصة غير صالحة.' });
+
+      if (method === 'GET') {
+        const rows = await prisma.$queryRawUnsafe(
+          `SELECT commission_bps AS "commissionBps", updated_by_admin_id AS "updatedByAdminId", updated_at AS "updatedAt"
+           FROM platform_commission_settings WHERE id = 'global' LIMIT 1`,
+        ).catch(() => []);
+        const current = rows[0] || { commissionBps: 800, updatedByAdminId: null, updatedAt: null };
+        return sendJson(res, 200, { success: true, data: current });
+      }
+
+      const body = await parseJsonBody(req);
+      let nextBps = null;
+      if (body?.commissionBps !== undefined) {
+        const parsed = Number(body.commissionBps);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 5000) nextBps = parsed;
+      } else if (body?.commissionPercent !== undefined) {
+        const pct = Number(body.commissionPercent);
+        if (Number.isFinite(pct) && pct >= 0 && pct <= 50) nextBps = Math.round(pct * 100);
+      }
+      if (nextBps === null) {
+        return sendJson(res, 400, { success: false, error: 'commissionBps must be an integer between 0 and 5000.' });
+      }
+
+      const adminActorId = admin.id || session.sub;
+      const updated = await prisma.$transaction(async (tx) => {
+        const curRows = await tx.$queryRawUnsafe(
+          `SELECT commission_bps AS "commissionBps" FROM platform_commission_settings WHERE id = 'global' FOR UPDATE`,
+        );
+        const oldBps = curRows[0] ? Number(curRows[0].commissionBps) : 800;
+        await tx.$executeRawUnsafe(
+          `INSERT INTO platform_commission_settings (id, commission_bps, updated_by_admin_id, updated_at)
+           VALUES ('global', $1, $2, NOW())
+           ON CONFLICT (id) DO UPDATE
+           SET commission_bps = EXCLUDED.commission_bps,
+               updated_by_admin_id = EXCLUDED.updated_by_admin_id,
+               updated_at = NOW()`,
+          nextBps,
+          adminActorId,
+        );
+        await tx.$executeRawUnsafe(
+          `INSERT INTO platform_commission_audit (id, admin_id, old_commission_bps, new_commission_bps, changed_at)
+           VALUES ($1, $2, $3, $4, NOW())`,
+          randomUUID(),
+          adminActorId,
+          oldBps,
+          nextBps,
+        );
+        return { oldCommissionBps: oldBps, commissionBps: nextBps, updatedByAdminId: adminActorId };
+      });
+      return sendJson(res, 200, { success: true, data: updated });
     }
     if (pathname === '/api/platform/session' && method === 'GET') {
       res.setHeader('Cache-Control', 'no-store');
@@ -4837,6 +4897,12 @@ const server = http.createServer(async (req, res) => {
         const vatAmount = (!vatIncluded && vatPct > 0) ? Math.round((calculated.total + serviceChargeAmount) * (vatPct / 100) * 100) / 100 : 0;
         const orderId = randomUUID();
         const totalAmount = Math.round((calculated.total + serviceChargeAmount + vatAmount) * 100) / 100;
+        const globalCommissionRows = await prisma.$queryRawUnsafe(
+          `SELECT commission_bps AS "commissionBps" FROM platform_commission_settings WHERE id = 'global' LIMIT 1`,
+        ).catch(() => []);
+        const snapshotCommissionBps = globalCommissionRows[0]?.commissionBps !== undefined
+          ? Number(globalCommissionRows[0].commissionBps)
+          : 800;
         const autoAccept = Boolean(cafeSettings.autoAcceptOrders) && !isPosOrder;
         const initialState = autoAccept ? 'preparing' : 'new';
         const initialStatus = autoAccept ? 'قيد التحضير' : 'طلب جديد';
@@ -4878,6 +4944,7 @@ const server = http.createServer(async (req, res) => {
           fulfilmentType,
           paymentType,
           selfCollect,
+          commissionBps: snapshotCommissionBps,
           createdAt: new Date().toISOString(),
           idempotencyKey,
         };
@@ -5006,7 +5073,7 @@ const server = http.createServer(async (req, res) => {
 
     function hasImmutableOrderFieldMutation(body) {
       if (!body || typeof body !== 'object') return false;
-      return ['fulfilmentType', 'fulfilment', 'paymentType', 'selfCollect', 'orderType', 'paymentMethod']
+      return ['fulfilmentType', 'fulfilment', 'paymentType', 'selfCollect', 'commissionBps', 'orderType', 'paymentMethod']
         .some((k) => body[k] !== undefined);
     }
 
@@ -5325,10 +5392,13 @@ const server = http.createServer(async (req, res) => {
       const customer = ownerAllowed ? null : await getCustomerFromRequest(req, customerAuthService);
       const customerAllowed = Boolean(customer && isCustomerOrderOwnedBy(foundOrder, customer));
       if (!ownerAllowed && !customerAllowed) return sendJson(res, 403, { success: false, error: 'Not authorized to confirm this order.' });
-      if (!['ready', 'done'].includes(foundOrder.state) && foundOrder.state !== 'completed') {
-        return sendJson(res, 409, { success: false, error: 'The order is not ready for pickup.' });
+      if (foundOrder.state === 'done' || foundOrder.state === 'completed') {
+        return sendJson(res, 200, { success: true, data: foundOrder, duplicate: true });
       }
-      if (foundOrder.state === 'done') return sendJson(res, 200, { success: true, data: foundOrder, duplicate: true });
+      const confirmTransition = validateOrderStatusTransition(foundOrder.state, 'done');
+      if (!confirmTransition.valid) {
+        return sendJson(res, 409, { success: false, code: confirmTransition.code, error: 'The order is not ready for pickup.' });
+      }
 
       const previousState = foundOrder.state;
       foundOrder.state = 'done';

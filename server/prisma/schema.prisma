@@ -1035,6 +1035,7 @@ model Order {
   fulfilmentType String   @default("in_cafe") @map("fulfilment_type") @db.VarChar(20)
   paymentType    String   @default("cash") @map("payment_type") @db.VarChar(20)
   selfCollect    Boolean  @default(true) @map("self_collect")
+  commissionBps  Int      @default(800) @map("commission_bps")
   status         String   @default("pending")
   rejectedByUserId String? @map("rejected_by_user_id") @db.VarChar(120)
   rejectedByRole   String? @map("rejected_by_role") @db.VarChar(30)
@@ -1554,4 +1555,24 @@ model LedgerEntry {
   @@index([gatewayName, gatewayTransactionId], name: "idx_ledger_entries_gateway_tx")
   @@index([gatewayName, gatewayEventId], name: "idx_ledger_entries_gateway_event")
   @@map("ledger_entries")
+}
+
+model PlatformCommissionSetting {
+  id               String   @id @db.VarChar(40)
+  commissionBps    Int      @default(800) @map("commission_bps")
+  updatedByAdminId String?  @map("updated_by_admin_id") @db.VarChar(120)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("platform_commission_settings")
+}
+
+model PlatformCommissionAudit {
+  id               String   @id @default(uuid())
+  adminId          String   @map("admin_id") @db.VarChar(120)
+  oldCommissionBps Int      @map("old_commission_bps")
+  newCommissionBps Int      @map("new_commission_bps")
+  changedAt        DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+
+  @@index([changedAt], name: "idx_platform_commission_audit_changed")
+  @@map("platform_commission_audit")
 }

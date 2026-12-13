@@ -111,8 +111,9 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
       BEGIN
         IF NEW.fulfilment_type IS DISTINCT FROM OLD.fulfilment_type
            OR NEW.payment_type IS DISTINCT FROM OLD.payment_type
-           OR NEW.self_collect IS DISTINCT FROM OLD.self_collect THEN
-          RAISE EXCEPTION 'Order fulfilment_type, payment_type, and self_collect are immutable after creation'
+           OR NEW.self_collect IS DISTINCT FROM OLD.self_collect
+           OR NEW.commission_bps IS DISTINCT FROM OLD.commission_bps THEN
+          RAISE EXCEPTION 'Order fulfilment_type, payment_type, self_collect, and commission_bps are immutable after creation'
             USING ERRCODE = 'check_violation';
         END IF;
         RETURN NEW;
@@ -126,6 +127,9 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
       FOR EACH ROW
       EXECUTE FUNCTION prevent_immutable_order_fulfilment_payment_update()
     `);
+    await db.$executeRawUnsafe(
+      `INSERT INTO platform_commission_settings (id, commission_bps, updated_at) VALUES ('global', 800, NOW()) ON CONFLICT (id) DO NOTHING`,
+    );
     for (const ddl of [
       `CREATE TABLE IF NOT EXISTS cafe_billing_contracts (
         id TEXT PRIMARY KEY, cafe_id TEXT NOT NULL, commission_bps INT NOT NULL DEFAULT 0,
@@ -157,6 +161,7 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
         updated_by TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`,
       `ALTER TABLE orders ADD COLUMN IF NOT EXISTS loyalty_program_id TEXT, ADD COLUMN IF NOT EXISTS loyalty_stamps_redeemed INT NOT NULL DEFAULT 0`,
+      `ALTER TABLE platform_admin_accounts ADD COLUMN IF NOT EXISTS session_revoked_before TIMESTAMPTZ`,
       `CREATE TABLE IF NOT EXISTS customers (
         id TEXT PRIMARY KEY, "cafeId" TEXT NOT NULL, name TEXT NOT NULL, "nameEn" TEXT,
         phone TEXT, email TEXT, "stampsCount" INT NOT NULL DEFAULT 0, "ordersCount" INT NOT NULL DEFAULT 0,
@@ -192,10 +197,16 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
     const baristaPass = 'BaristaStrongPass!2026';
 
     const ownerHash = await hashPassword(ownerPass);
+    const adminId = randomUUID();
+    const adminEmail = `admin_${runId}@cupback.test`;
+    const adminPass = 'PlatformAdminStrong!2026';
+    const adminHash = await hashPassword(adminPass);
     const customer1Id = randomUUID();
     const customer2Id = randomUUID();
+    const customer3Id = randomUUID();
     const customer1Token = `cust1_${randomBytes(24).toString('hex')}`;
     const customer2Token = `cust2_${randomBytes(24).toString('hex')}`;
+    const customer3Token = `cust3_${randomBytes(24).toString('hex')}`;
 
     await db.$executeRawUnsafe(
       `INSERT INTO areas(id, name_ar, name_en, updated_at) VALUES ($1, 'منطقة', 'Area', NOW())`,
@@ -233,18 +244,27 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
       randomUUID(), ownerAPhone, cafeAId, ownerHash,
     );
     await db.$executeRawUnsafe(
+      `INSERT INTO platform_admin_accounts(id, email, display_name, password_hash, is_active, created_at, updated_at)
+       VALUES ($1, $2, 'Platform Admin', $3, TRUE, NOW(), NOW())`,
+      adminId, adminEmail, adminHash,
+    );
+    await db.$executeRawUnsafe(
       `INSERT INTO customer_accounts(id, full_name, phone_number, phone_verified_at, status, created_at, updated_at)
        VALUES ($1, 'Customer One', $2, NOW(), 'active', NOW(), NOW()),
-              ($3, 'Customer Two', $4, NOW(), 'active', NOW(), NOW())`,
+              ($3, 'Customer Two', $4, NOW(), 'active', NOW(), NOW()),
+              ($5, 'Customer Three', $6, NOW(), 'active', NOW(), NOW())`,
       customer1Id, customer1Phone,
       customer2Id, customer2Phone,
+      customer3Id, canonicalizeEgyptianPhone(`015${randomPhoneSuffix()}`),
     );
     await db.$executeRawUnsafe(
       `INSERT INTO customer_sessions(id, customer_id, token_hash, expires_at, created_at)
        VALUES ($1, $2, $3, NOW() + INTERVAL '1 day', NOW()),
-              ($4, $5, $6, NOW() + INTERVAL '1 day', NOW())`,
+              ($4, $5, $6, NOW() + INTERVAL '1 day', NOW()),
+              ($7, $8, $9, NOW() + INTERVAL '1 day', NOW())`,
       randomUUID(), customer1Id, createHash('sha256').update(customer1Token).digest('base64url'),
       randomUUID(), customer2Id, createHash('sha256').update(customer2Token).digest('base64url'),
+      randomUUID(), customer3Id, createHash('sha256').update(customer3Token).digest('base64url'),
     );
 
     const port = await getFreePort();
@@ -372,7 +392,39 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
     assert.equal(phoneUpdateBody.customerPhoneUpdatedByRole, 'barista');
     assert.ok(phoneUpdateBody.customerPhoneUpdatedAt);
 
-    // 2. Barista completes cash order end-to-end (accept -> ready -> handover) with gateway disabled
+    // 1c. Global commission starts at flat 8% (800 bps); cafe owner cannot change it
+    assert.equal(order1.commissionBps, 800);
+    const ownerChangeCommRes = await fetch(`${baseUrl}/api/platform/commission`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ commissionBps: 600 }),
+    });
+    assert.equal(ownerChangeCommRes.status, 403);
+
+    // Platform admin logs in and changes global commission from 800 bps (8%) -> 600 bps (6%)
+    const adminLoginRes = await fetch(`${baseUrl}/api/platform/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: adminEmail, password: adminPass }),
+    });
+    assert.equal(adminLoginRes.status, 200);
+    const adminToken = (await adminLoginRes.json()).data.token;
+
+    const adminChangeCommRes = await fetch(`${baseUrl}/api/platform/commission`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ commissionBps: 600 }),
+    });
+    assert.equal(adminChangeCommRes.status, 200, `Expected 200, got ${adminChangeCommRes.status}: ${await adminChangeCommRes.clone().text()}\nSERVER:\n${serverChild.getOutput()}`);
+    const commAuditRows = await db.$queryRawUnsafe(
+      `SELECT admin_id, old_commission_bps, new_commission_bps, changed_at FROM platform_commission_audit ORDER BY changed_at DESC LIMIT 1`,
+    );
+    assert.equal(commAuditRows[0].admin_id, adminId);
+    assert.equal(commAuditRows[0].old_commission_bps, 800);
+    assert.equal(commAuditRows[0].new_commission_bps, 600);
+    assert.ok(commAuditRows[0].changed_at);
+
+    // 2. Barista completes order1 (created at 8%) -> ledger MUST book 800 piasters (8%), NOT 6%
     const acceptRes = await fetch(`${baseUrl}/api/barista/orders/${order1.id}/accept`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${baristaToken}` },
@@ -396,7 +448,22 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
     assert.equal(handedOverOrder.state, 'done');
     assert.equal(handedOverOrder.handedOverByUserId, baristaUserId);
 
-    // Verify zero payment_intents and exact balanced cash commission receivable ledger rows
+    // Status machine: done cannot return to preparing, and cannot be rejected after handover
+    const doneToPreparingRes = await fetch(`${baseUrl}/api/orders/${order1.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${baristaToken}` },
+      body: JSON.stringify({ state: 'preparing' }),
+    });
+    assert.equal(doneToPreparingRes.status, 409);
+
+    const rejectAfterHandoverRes = await fetch(`${baseUrl}/api/barista/orders/${order1.id}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${baristaToken}` },
+      body: JSON.stringify({ rejectionReason: 'Too late' }),
+    });
+    assert.equal(rejectAfterHandoverRes.status, 409);
+
+    // Verify zero payment_intents and exact balanced 8% (800 piasters) cash commission receivable ledger rows
     const intentRows = await db.$queryRawUnsafe(`SELECT * FROM payment_intents WHERE order_id = $1`, order1.id);
     assert.equal(intentRows.length, 0);
 
@@ -407,17 +474,49 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
        ORDER BY amount_piasters DESC`,
       order1.id,
     );
-    console.log('# CASH_LEDGER_ROWS:', JSON.stringify(ledgerRows));
+    console.log('# CASH_LEDGER_8PCT_ROWS:', JSON.stringify(ledgerRows));
     assert.equal(ledgerRows.length, 2);
     assert.equal(ledgerRows[0].entry_type, 'cash_commission_receivable');
     assert.equal(ledgerRows[0].account, 'cafe_receivable');
-    assert.equal(ledgerRows[0].amount_piasters, 1000);
+    assert.equal(ledgerRows[0].amount_piasters, 800);
     assert.equal(ledgerRows[0].gateway_name, 'cash');
     assert.equal(ledgerRows[1].entry_type, 'cupback_commission');
     assert.equal(ledgerRows[1].account, 'cupback_revenue');
-    assert.equal(ledgerRows[1].amount_piasters, -1000);
+    assert.equal(ledgerRows[1].amount_piasters, -800);
     assert.equal(ledgerRows[1].gateway_name, 'cash');
     assert.equal(ledgerRows.reduce((s, r) => s + r.amount_piasters, 0), 0);
+
+    // 2b. Create a second cash order (order3) at the new 6% rate -> ledger books 600 piasters (6%)
+    const createOrder3Res = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customer3Token}` },
+      body: JSON.stringify({
+        cafeId: cafeAId,
+        idempotencyKey: `idem_3_${runId}`,
+        fulfilmentType: 'in_cafe',
+        paymentType: 'cash',
+        selfCollect: true,
+        items: [{ productId: productAId, quantity: 1 }],
+      }),
+    });
+    assert.equal(createOrder3Res.status, 201);
+    const order3 = (await createOrder3Res.json()).data;
+    assert.equal(order3.commissionBps, 600);
+
+    assert.equal((await fetch(`${baseUrl}/api/barista/orders/${order3.id}/accept`, { method: 'POST', headers: { Authorization: `Bearer ${baristaToken}` } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/barista/orders/${order3.id}/ready`, { method: 'POST', headers: { Authorization: `Bearer ${baristaToken}` } })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/barista/orders/${order3.id}/handover`, { method: 'POST', headers: { Authorization: `Bearer ${baristaToken}` } })).status, 200);
+
+    const ledgerRows3 = await db.$queryRawUnsafe(
+      `SELECT entry_type, account, amount_piasters::int AS amount_piasters, gateway_name
+       FROM ledger_entries
+       WHERE order_id = $1
+       ORDER BY amount_piasters DESC`,
+      order3.id,
+    );
+    console.log('# CASH_LEDGER_6PCT_ROWS:', JSON.stringify(ledgerRows3));
+    assert.equal(ledgerRows3[0].amount_piasters, 600);
+    assert.equal(ledgerRows3[1].amount_piasters, -600);
 
     // 3b. Customer 2 places a delivery cash order -> barista rejects with reason -> visible to owner
     const createOrder2Res = await fetch(`${baseUrl}/api/orders`, {
@@ -456,6 +555,19 @@ test('Phase 2b: order fulfilment immutability, cash ledger, barista order flow, 
     assert.equal(rejectedOrder.rejectedByRole, 'barista');
     assert.equal(rejectedOrder.rejectionReason, 'Out of oat milk');
     assert.ok(rejectedOrder.rejectedAt);
+
+    // Status machine: rejected order cannot be accepted
+    const acceptRejectedRes = await fetch(`${baseUrl}/api/barista/orders/${order2.id}/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.equal(acceptRejectedRes.status, 409);
+
+    // DB trigger: payment_type update is also refused at DB level while audit columns above succeeded
+    await assert.rejects(
+      db.$executeRawUnsafe(`UPDATE orders SET payment_type = 'card' WHERE id = $1`, order2.id),
+      /immutable after creation/i,
+    );
 
     // Owner still sees the rejected order and who rejected it & why
     const ownerOrdersRes = await fetch(`${baseUrl}/api/cafes/${cafeAId}/orders`, {

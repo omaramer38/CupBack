@@ -37,21 +37,19 @@ export async function recordCashOrderCompletionLedger(tx, {
     return { created: false, commissionPiasters: 0 };
   }
 
-  const contracts = await tx.$queryRawUnsafe(
-    `SELECT commission_bps, fixed_fee_per_order_piasters
-     FROM cafe_billing_contracts
-     WHERE cafe_id = $1 AND (effective_to IS NULL OR effective_to >= CURRENT_DATE)
-     ORDER BY updated_at DESC NULLS LAST, created_at DESC
+  const orderRows = await tx.$queryRawUnsafe(
+    `SELECT commission_bps AS "commissionBps"
+     FROM orders
+     WHERE id = $1
      LIMIT 1`,
-    safeCafeId,
+    safeOrderId,
   ).catch(() => []);
 
-  const contract = contracts[0] || { commission_bps: 0, fixed_fee_per_order_piasters: 0 };
+  const rawBps = orderRows[0]?.commissionBps;
+  const bps = rawBps !== undefined && rawBps !== null ? Math.max(0, Number(rawBps)) : 800;
   const safeSubtotal = Math.max(0, Math.round(Number(subtotalPiasters || 0)));
   const safeTotal = Math.max(0, Math.round(Number(totalPiasters || 0)));
-  const bps = Math.max(0, Number(contract.commission_bps ?? 0));
-  const fixedPiasters = Math.max(0, Number(contract.fixed_fee_per_order_piasters ?? 0));
-  const commissionPiasters = Math.round((safeSubtotal * bps) / 10_000) + fixedPiasters;
+  const commissionPiasters = Math.round((safeSubtotal * bps) / 10_000);
 
   const metadata = JSON.stringify({
     paymentType: 'cash',
@@ -60,7 +58,6 @@ export async function recordCashOrderCompletionLedger(tx, {
     totalPiasters: safeTotal,
     commissionPiasters,
     commissionBps: bps,
-    fixedFeePiasters: fixedPiasters,
   });
 
   await tx.$executeRawUnsafe(
