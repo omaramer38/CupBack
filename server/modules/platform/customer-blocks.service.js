@@ -10,8 +10,6 @@ import { canonicalizeEgyptianPhone, customerPhoneLookupVariants } from '../../se
 const BLOCK_CACHE_TTL_SECONDS = 300;
 const HIGH_RISK_CACHE_NAMESPACE = 'cust_high_risk';
 const HIGH_RISK_CACHE_TTL_SECONDS = 45;
-const MAX_FALLBACK_BLOCKS = 500;
-const memoryFallbackBlocks = new Map();
 
 export async function invalidateHighRiskModerationCache() {
   await invalidatePlatformCache(`${HIGH_RISK_CACHE_NAMESPACE}:*`);
@@ -45,36 +43,22 @@ export async function isCustomerPhoneBlocked(rawPhone, { prisma = defaultPrisma,
   const phoneKey = normalizeBlockPhoneKey(String(rawPhone || ''));
   if (!phoneKey) return { blocked: false, reason: null, phoneKey: '' };
 
-  if (process.env.STORAGE_DRIVER && process.env.STORAGE_DRIVER !== 'postgres') {
-    const entry = memoryFallbackBlocks.get(phoneKey);
-    return entry
-      ? { blocked: true, reason: entry.reason, phoneKey }
-      : { blocked: false, reason: null, phoneKey };
-  }
-
   const loader = async () => {
-    try {
-      const rows = await prisma.$queryRawUnsafe(
-        `SELECT reason, blocked_by_admin_id AS "blockedByAdminId", created_at AS "createdAt"
-         FROM platform_customer_blocks
-         WHERE phone_key = $1 AND is_active = TRUE
-         LIMIT 1`,
-        phoneKey,
-      );
-      if (rows.length > 0) {
-        return {
-          blocked: true,
-          reason: String(rows[0].reason || ''),
-          blockedAt: rows[0].createdAt || null,
-        };
-      }
-      return { blocked: false, reason: null, blockedAt: null };
-    } catch {
-      const entry = memoryFallbackBlocks.get(phoneKey);
-      return entry
-        ? { blocked: true, reason: entry.reason, blockedAt: entry.createdAt }
-        : { blocked: false, reason: null, blockedAt: null };
+    const rows = await prisma.$queryRawUnsafe(
+      `SELECT reason, blocked_by_admin_id AS "blockedByAdminId", created_at AS "createdAt"
+       FROM platform_customer_blocks
+       WHERE phone_key = $1 AND is_active = TRUE
+       LIMIT 1`,
+      phoneKey,
+    );
+    if (rows.length > 0) {
+      return {
+        blocked: true,
+        reason: String(rows[0].reason || ''),
+        blockedAt: rows[0].createdAt || null,
+      };
     }
+    return { blocked: false, reason: null, blockedAt: null };
   };
 
   if (!useCache) {
@@ -103,24 +87,6 @@ export async function blockCustomer(
   const cleanReason = String(reason || '').trim().slice(0, 400) || 'عدم استلام الطلب أو مخالفة سياسة الاستخدام';
   const cleanName = String(customerName || '').trim().slice(0, 150);
   const variants = resolveLookupVariants(cleanPhone);
-
-  if (process.env.STORAGE_DRIVER && process.env.STORAGE_DRIVER !== 'postgres') {
-    if (memoryFallbackBlocks.size >= MAX_FALLBACK_BLOCKS) {
-      memoryFallbackBlocks.delete(memoryFallbackBlocks.keys().next().value);
-    }
-    const record = {
-      id: `blk_${randomUUID()}`,
-      phoneKey,
-      phoneNumber: cleanPhone,
-      customerName: cleanName,
-      reason: cleanReason,
-      isActive: true,
-      createdAt: new Date().toISOString(),
-    };
-    memoryFallbackBlocks.set(phoneKey, record);
-    await invalidatePlatformCache(getBlockCacheKey(phoneKey), `${HIGH_RISK_CACHE_NAMESPACE}:*`);
-    return record;
-  }
 
   const result = await prisma.$transaction(async (tx) => {
     const matchingAccounts = variants.length
@@ -190,23 +156,6 @@ export async function unblockCustomer(
 
   if (!cleanBlockId && !phoneKey) {
     throw Object.assign(new Error('يجب تحديد معرّف الحظر أو رقم الموبايل لفك الحظر.'), { statusCode: 400 });
-  }
-
-  if (process.env.STORAGE_DRIVER && process.env.STORAGE_DRIVER !== 'postgres') {
-    let removedKey = phoneKey;
-    if (!removedKey && cleanBlockId) {
-      for (const [k, v] of memoryFallbackBlocks) {
-        if (v.id === cleanBlockId) {
-          removedKey = k;
-          break;
-        }
-      }
-    }
-    if (removedKey) {
-      memoryFallbackBlocks.delete(removedKey);
-      await invalidatePlatformCache(getBlockCacheKey(removedKey), `${HIGH_RISK_CACHE_NAMESPACE}:*`);
-    }
-    return { unblocked: Boolean(removedKey), phoneKey: removedKey || null };
   }
 
   const updated = await prisma.$transaction(async (tx) => {
@@ -284,11 +233,6 @@ export async function listPlatformCustomersForModeration(
   const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
   const cleanSearch = String(search || '').trim();
   const cleanFilter = ['all', 'blocked', 'high_risk'].includes(filter) ? filter : 'all';
-
-  if (process.env.STORAGE_DRIVER && process.env.STORAGE_DRIVER !== 'postgres') {
-    const items = [...memoryFallbackBlocks.values()];
-    return { customers: items.slice(safeOffset, safeOffset + safeLimit), totalCount: items.length };
-  }
 
   if (cleanFilter === 'blocked') {
     const params = [];

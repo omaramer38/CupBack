@@ -149,7 +149,7 @@ test('server & UI enforce customer block, require customer phone on orders, and 
   assert.match(ordersTabSrc, /blockPlatformCustomer/);
 });
 
-test('platform router RBAC rejects non-platform_admin callers and memory fallback enforces full block/unblock cycle across phone formats', async () => {
+test('platform router RBAC rejects non-platform_admin callers', async () => {
   const responses = [];
   const captureSendJson = (_res, status, payload) => responses.push({ status, payload });
 
@@ -168,39 +168,6 @@ test('platform router RBAC rejects non-platform_admin callers and memory fallbac
   for (const r of responses) {
     assert.equal(r.status, 403);
     assert.equal(r.payload.success, false);
-  }
-
-  const prevDriver = process.env.STORAGE_DRIVER;
-  process.env.STORAGE_DRIVER = 'memory';
-  try {
-    const initialCheck = await isCustomerPhoneBlocked('01099887766');
-    assert.equal(initialCheck.blocked, false);
-
-    const createdBlock = await blockCustomer({
-      phone: '01099887766',
-      customerName: 'عميل تجريبي',
-      reason: 'طلب أوردر ولم يأت لاستلامه',
-      adminId: 'admin_1',
-    });
-    assert.equal(createdBlock.isActive, true);
-    assert.equal(createdBlock.phoneKey, '201099887766');
-
-    for (const variant of ['01099887766', '+201099887766', '201099887766', '00201099887766']) {
-      const checkVariant = await isCustomerPhoneBlocked(variant);
-      assert.equal(checkVariant.blocked, true, `Expected ${variant} to be blocked`);
-    }
-
-    const listed = await listPlatformCustomersForModeration({ filter: 'blocked' });
-    assert.ok(listed.customers.some((c) => c.phoneKey === '201099887766'));
-
-    const unblocked = await unblockCustomer({ phone: '+201099887766' });
-    assert.equal(unblocked.unblocked, true);
-
-    const afterUnblock = await isCustomerPhoneBlocked('01099887766');
-    assert.equal(afterUnblock.blocked, false);
-  } finally {
-    if (prevDriver === undefined) delete process.env.STORAGE_DRIVER;
-    else process.env.STORAGE_DRIVER = prevDriver;
   }
 
   // Verify owner/barista order loader includes customerPhone on every returned order

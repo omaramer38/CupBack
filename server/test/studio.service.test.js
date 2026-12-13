@@ -574,8 +574,6 @@ test('admin curated ordering (random vs pinned_then_random) normalizes safely, u
 
   assert.match(indexSrc, /unnest\(\$2::text\[\]\) WITH ORDINALITY AS pin\(id, pos\)/);
   assert.doesNotMatch(indexSrc, /const appConfig = offset === 0/);
-  assert.match(indexSrc, /function isPublicDirectoryCafe/);
-  assert.match(indexSrc, /filter\(isPublicDirectoryCafe\)/);
   assert.match(indexSrc, /تعذر تحميل دليل الكافيهات حالياً/);
   assert.match(studioSrc, /filterValidPinnedIds/);
   assert.match(workerSrc, /job\.name === 'studio-cache-warm'/);

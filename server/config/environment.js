@@ -159,11 +159,11 @@ export function validateEnvironment(env = process.env, {
     ? env.STORAGE_DRIVER.trim()
     : '';
   const storageDriver = configuredStorageDriver || 'postgres';
-  if (!['postgres', 'json'].includes(storageDriver)) {
-    throw new Error('STORAGE_DRIVER must be postgres or json.');
-  }
   if (nodeEnv === 'production' && configuredStorageDriver !== 'postgres') {
     throw new Error('STORAGE_DRIVER must be postgres in production.');
+  }
+  if (storageDriver !== 'postgres') {
+    throw new Error('STORAGE_DRIVER must be postgres; JSON/in-memory storage has been removed.');
   }
 
   const databaseUrl = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';

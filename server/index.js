@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readRuntimeState, writeRuntimeState, closeRuntimeStore, prisma, API_INSTANCE_ID, createOrderOutboxPayload } from './storage/runtime-store.js';
+import { closeRuntimeStore, prisma, API_INSTANCE_ID, createOrderOutboxPayload } from './storage/runtime-store.js';
 import {
   SSE_REPLAY_MAX_EVENTS,
   SSE_REPLAY_OVERLAP_MS,
@@ -104,7 +104,6 @@ import {
   authorizeCustomerOrderRead,
   getCustomerActiveOrder,
   getCustomerOrderById,
-  getCustomerOrderFromMemory,
   getCustomerOrderSnapshot,
 } from './services/customer-order-read.service.js';
 import { isCustomerOrderOwnedBy } from './services/customer-access.service.js';
@@ -182,13 +181,15 @@ registerProcessCrashHandlers({ processName: 'cupback-api' });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DB_FILE = path.join(__dirname, 'data', 'cupback_db.json');
 const environmentConfig = validateEnvironment(process.env);
 assertSessionSecretConfigured();
 const PORT = environmentConfig.port;
 const STARTUP_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = environmentConfig.shutdownTimeoutMs;
 const STORAGE_DRIVER = environmentConfig.storageDriver;
+if (STORAGE_DRIVER !== 'postgres') {
+  throw new Error('STORAGE_DRIVER must be "postgres"; JSON/in-memory storage has been removed.');
+}
 if (environmentConfig.nodeEnv === 'production' && environmentConfig.trustedProxyHops === 0) {
   console.warn('[Config Warning] TRUSTED_PROXY_HOPS is 0 in production; rate limits will key on socket remoteAddress.');
 }
@@ -243,7 +244,6 @@ const cafeAccessStatusCache = new Map();
 const CAFE_ACCESS_CACHE_TTL_MS = 30_000;
 
 async function getCafeAccessBlockReason(cafeId, accountId, role) {
-  if (STORAGE_DRIVER !== 'postgres') return null;
   const cacheKey = `${cafeId}:${role}:${accountId || ''}`;
   const now = Date.now();
   const cached = cafeAccessStatusCache.get(cacheKey);
@@ -297,10 +297,6 @@ async function requireCafePermission(req, res, cafeId, permissionKey = null, { o
   }
   if (ownerOnly) {
     sendJson(res, 403, { success: false, error: 'هذا الإجراء متاح لمالك الكافيه فقط.' });
-    return null;
-  }
-  if (STORAGE_DRIVER !== 'postgres') {
-    sendJson(res, 403, { success: false, error: 'صلاحيات الموظفين تتطلب اتصال قاعدة البيانات.' });
     return null;
   }
   const authCtx = await getStaffAuthContext(prisma, session.sub, cafeId);
@@ -406,7 +402,7 @@ function publicCafe(cafe, includeMenu = false) {
     nameEn: cafe.nameEn,
     category: cafe.category,
     categoryEn: cafe.categoryEn,
-    mostOrderedProductId: cafe.mostOrderedProductId || mostOrderedProductIdFromRuntime(cafe),
+    mostOrderedProductId: cafe.mostOrderedProductId || null,
     location: cafe.location,
     rating: cafe.rating,
     reviewsCount: cafe.reviewsCount,
@@ -428,22 +424,6 @@ function publicCafe(cafe, includeMenu = false) {
     ...(cafe.orderSettings ? { orderSettings: cafe.orderSettings } : {}),
     ...(includeMenu ? { menu: (cafe.menu || []).map(publicProduct) } : {}),
   };
-}
-
-function mostOrderedProductIdFromRuntime(cafe) {
-  const totals = new Map();
-  const completedStates = new Set(['done', 'completed', 'fulfilled', 'مكتمل', 'تم الاستلام']);
-  for (const order of cafe.orders || []) {
-    const states = [order.state, order.status]
-      .map((value) => String(value || '').trim().toLowerCase());
-    if (!states.some((state) => completedStates.has(state))) continue;
-    for (const item of order.itemsDetails || []) {
-      const productId = String(item.productId || '');
-      if (!productId) continue;
-      totals.set(productId, (totals.get(productId) || 0) + Math.max(1, Number(item.quantity) || 1));
-    }
-  }
-  return [...totals.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))[0]?.[0] || null;
 }
 
 async function getMostOrderedProductsFromPostgres(cafeIds) {
@@ -522,7 +502,6 @@ function toPublicOrderSettings(settings = {}) {
 }
 
 async function getCafeBillingContractCached(cafeId) {
-  if (STORAGE_DRIVER !== 'postgres') return { commissionBps: 0, fixedFeePiasters: '0' };
   const cached = await getCachedCafeReport(
     cafeId,
     'billing_contract',
@@ -547,7 +526,6 @@ async function getCafeBillingContractCached(cafeId) {
 }
 
 async function getCafeOrderSettings(cafeId) {
-  if (STORAGE_DRIVER !== 'postgres') return {};
   const cached = await getCachedCafeReport(
     cafeId,
     'owner_settings',
@@ -975,251 +953,9 @@ const DEFAULT_PRODUCTS_CAFE_1 = [
   },
 ];
 
-const DEFAULT_DB = {
-  cafes: {
-    cafe_1: {
-      id: 'cafe_1',
-      name: 'مقهى الزيتون',
-      nameEn: 'Zeitoun Specialty Coffee',
-      category: 'قهوة مختصة ومخبوزات',
-      categoryEn: 'Specialty Coffee & Bakery',
-      location: 'شارع الاستاد، كفر الشيخ',
-      phone: '01012345671',
-      ownerName: 'طارق عبد الله (كابتن طارق)',
-      branchName: 'فرع كفر الشيخ (شارع الجيش)',
-      rating: 4.9,
-      reviewsCount: 142,
-      distance: '800 متر',
-      requiredOrdersForReward: 6,
-      activeOffer: 'خصم 20% على المشروبات الباردة',
-      activeOfferDetails: 'سارٍ على جميع أصناف السبانش لاتيه والكولد برو عند الدفع كاش أو الاستلام من الفرع.',
-      image: 'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=700&auto=format&fit=crop&q=80',
-      logo: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=200&auto=format&fit=crop&q=80',
-      gallery: [
-        'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=800&auto=format&fit=crop&q=80',
-        'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=800&auto=format&fit=crop&q=80',
-        'https://images.unsplash.com/photo-1442512595331-e89e73853f31?w=800&auto=format&fit=crop&q=80',
-        'https://images.unsplash.com/photo-1517256064527-09c73fc73e38?w=800&auto=format&fit=crop&q=80',
-      ],
-      status: {
-        isOpen: true,
-        stateKey: 'open',
-        label: 'مفتوح لاستقبال الطلبات',
-        note: 'الشيفت يسير بانتظام واستقبال الطلبات متاح لجميع العملاء.',
-        badgeColor: '#4b9a73',
-      },
-      branding: {
-        primaryColor: '#b96d3c',
-        fontFamily: 'Cairo',
-        fontFamilyEn: 'Plus Jakarta Sans',
-        coverImage: 'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=700&auto=format&fit=crop&q=80',
-        logoImage: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=200&auto=format&fit=crop&q=80',
-        headlineAr: 'مقهى الزيتون · تجربة القهوة الحرفية',
-        headlineEn: 'Zeitoun Specialty Coffee · Artisanal Craft',
-        taglineAr: 'قهوة مختصة، أجواء دافئة، وحبوب طازجة محمصة بعناية فائقة.',
-        taglineEn: 'Specialty coffee, warm atmosphere & finely roasted beans.',
-      },
-      menu: DEFAULT_PRODUCTS_CAFE_1,
-      orders: [],
-      offers: [
-        {
-          id: 'offer-1',
-          cafeId: 'cafe_1',
-          code: 'COLD20',
-          title: 'خصم 20% على المشروبات الباردة',
-          titleEn: '20% Off Cold Beverages',
-          desc: 'سارٍ على السبانش لاتيه والكولد برو والماتشا المثلجة.',
-          descEn: 'Valid on Spanish latte, cold brew and iced matcha.',
-          requiredCups: 0,
-          discountType: 'percentage',
-          discountValue: 20.0,
-          isActive: true,
-          createdAt: new Date().toISOString(),
-        },
-        {
-          id: 'offer-2',
-          cafeId: 'cafe_1',
-          code: 'FREE6TH',
-          title: 'الكوب السادس هدية مجانية',
-          titleEn: '6th Cup On The House',
-          desc: 'اجمع 5 أختام واستمتع بمشروبك المفضل مجاناً.',
-          descEn: 'Collect 5 stamps and enjoy your favorite coffee free.',
-          requiredCups: 6,
-          discountType: 'freeItem',
-          discountValue: 100.0,
-          isActive: true,
-          createdAt: new Date().toISOString(),
-        },
-      ],
-      customers: [
-        {
-          id: 'cust-1',
-          name: 'أحمد محمود',
-          nameEn: 'Ahmed Mahmoud',
-          phone: '01012345678',
-          segmentKey: 'vip',
-          segment: '👑 عميل دائم (VIP)',
-          orders: 14,
-          stampsCount: 4,
-          totalSpent: 1240.0,
-          spent: '1,240 ج.م',
-          fav: 'سبانش لاتيه مثلج',
-          lastVisit: 'اليوم',
-          discount: 'خصم 15٪',
-        },
-        {
-          id: 'cust-2',
-          name: 'مريم حسن',
-          nameEn: 'Mariam Hassan',
-          phone: '01011223344',
-          segmentKey: 'returning',
-          segment: '🔄 عميل متكرر',
-          orders: 8,
-          stampsCount: 2,
-          totalSpent: 790.0,
-          spent: '790 ج.م',
-          fav: 'فلات وايت أرتيزان',
-          lastVisit: 'اليوم',
-          discount: 'لا يوجد',
-        },
-      ],
-    },
-    cafe_2: {
-      id: 'cafe_2',
-      name: 'كافيه أروما (Aroma)',
-      nameEn: 'Aroma Coffee Lab',
-      category: 'إسبريسو بار ومثلجات',
-      categoryEn: 'Espresso Bar & Gelato',
-      location: 'حي الجامعة، كفر الشيخ',
-      phone: '01011112222',
-      ownerName: 'م. محمد',
-      branchName: 'فرع الجامعة',
-      rating: 4.7,
-      reviewsCount: 98,
-      distance: '1.4 كم',
-      requiredOrdersForReward: 5,
-      activeOffer: 'كوبون مجاني بعد 5 أكواب',
-      activeOfferDetails: 'اطلب 5 مرات واستلم مشروبك السادس مجاناً تماماً من اختيارك.',
-      image: 'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=700&auto=format&fit=crop&q=80',
-      logo: 'https://images.unsplash.com/photo-1534778101976-62847782c213?w=200&auto=format&fit=crop&q=80',
-      gallery: [
-        'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=800&auto=format&fit=crop&q=80',
-      ],
-      status: {
-        isOpen: true,
-        stateKey: 'open',
-        label: 'مفتوح لاستقبال الطلبات',
-        note: 'أهلاً بكم في كافيه أروما',
-        badgeColor: '#4b9a73',
-      },
-      branding: {
-        primaryColor: '#2e6b52',
-        fontFamily: 'Tajawal',
-        coverImage: 'https://images.unsplash.com/photo-1501339847302-ac426a4a7cbb?w=700&auto=format&fit=crop&q=80',
-        logoImage: 'https://images.unsplash.com/photo-1534778101976-62847782c213?w=200&auto=format&fit=crop&q=80',
-      },
-      menu: [
-        {
-          id: 'p2_1',
-          cafeId: 'cafe_2',
-          name: 'كورتادو سنجل أوريجن',
-          nameEn: 'Single Origin Cortado',
-          category: 'إسبريسو وحليب',
-          price: '60 ج.م',
-          priceVal: 60.0,
-          stock: true,
-          isAvailable: true,
-          image: 'https://images.unsplash.com/photo-1514432324607-a09d9b4aefdd?w=500&auto=format&fit=crop&q=80',
-          desc: 'نسبة متوازنة 1:1 من الإسبريسو القوي والحليب الدافئ المبخر.',
-        },
-      ],
-      orders: [],
-      offers: [],
-      customers: [],
-    },
-    cafe_3: {
-      id: 'cafe_3',
-      name: 'مقهى البلدة',
-      nameEn: 'Balad Café & Lounge',
-      category: 'قهوة عربية وشاي تركي',
-      categoryEn: 'Arabic Coffee & Turkish Tea',
-      location: 'شارع الجيش، كفر الشيخ',
-      phone: '01022223333',
-      ownerName: 'أ. محمود',
-      branchName: 'الفرع الرئيسي',
-      rating: 4.8,
-      reviewsCount: 110,
-      distance: '650 متر',
-      requiredOrdersForReward: 6,
-      activeOffer: 'خصم 15% على إجمالي الفاتورة',
-      activeOfferDetails: 'خصم فوري عند تسجيل الرميات واستلام الطلب من الكافيه.',
-      image: 'https://images.unsplash.com/photo-1442512595331-e89e73853f31?w=700&auto=format&fit=crop&q=80',
-      logo: 'https://images.unsplash.com/photo-1511920170033-f8396924c348?w=200&auto=format&fit=crop&q=80',
-      gallery: [],
-      status: {
-        isOpen: true,
-        stateKey: 'open',
-        label: 'مفتوح لاستقبال الطلبات',
-        note: 'مقهى البلدة يرحب بكم دائماً',
-        badgeColor: '#4b9a73',
-      },
-      branding: {
-        primaryColor: '#8a4b27',
-        fontFamily: 'Cairo',
-      },
-      menu: [],
-      orders: [],
-      offers: [],
-      customers: [],
-    },
-    cafe_4: {
-      id: 'cafe_4',
-      name: 'روسترز هب (Roasters)',
-      nameEn: 'Roasters Coffee Hub',
-      category: 'محمصة قهوة مختصة وبارستا هب',
-      categoryEn: 'Specialty Roastery & Barista Hub',
-      location: 'شارع النبوي المهندس، كفر الشيخ',
-      phone: '01033334444',
-      ownerName: 'شريف كمال',
-      branchName: 'الفرع التجاري',
-      rating: 4.9,
-      reviewsCount: 165,
-      distance: '1.9 كم',
-      requiredOrdersForReward: 6,
-      activeOffer: 'عرض تحميص الأسبوع - عبوة بن مجانية',
-      activeOfferDetails: 'اشترِ مشروبين مختصين واحصل على عينة بن 50 جرام مجاناً.',
-      image: 'https://images.unsplash.com/photo-1511920170033-f8396924c348?w=700&auto=format&fit=crop&q=80',
-      logo: 'https://images.unsplash.com/photo-1554118811-1e0d58224f24?w=200&auto=format&fit=crop&q=80',
-      gallery: [],
-      status: {
-        isOpen: true,
-        stateKey: 'open',
-        label: 'مفتوح لاستقبال الطلبات',
-        note: 'حبوب محمصة طازجة كل يوم',
-        badgeColor: '#4b9a73',
-      },
-      branding: {
-        primaryColor: '#c47d3d',
-        fontFamily: 'Cairo',
-      },
-      menu: [],
-      orders: [],
-      offers: [],
-      customers: [],
-    },
-  },
-  meta: {
-    lastUpdated: new Date().toISOString(),
-    version: 1,
-  },
-};
-
 // ============================================================================
 // DATABASE MANAGER
 // ============================================================================
-let db = null;
-let runtimeSnapshot = new Map();
-let persistenceQueue = Promise.resolve();
 
 async function getCustomerFromRequest(req, authService) {
   return authenticateCustomerRequest(req, authService, (customer) => recordCustomerPulse(customer.id));
@@ -1250,34 +986,7 @@ async function getVerifiedPlatformAdmin(session) {
   return admin;
 }
 
-async function loadDb() {
-  if (STORAGE_DRIVER === 'postgres') {
-    const loaded = await readRuntimeState();
-    if (Object.keys(loaded?.state?.cafes || {}).length === 0) {
-      throw new Error('PostgreSQL application state is empty; import the documented initial data before startup.');
-    }
-    db = loaded.state;
-    runtimeSnapshot = loaded.snapshot;
-    return db;
-  }
-  try {
-    if (fs.existsSync(DB_FILE)) {
-      const content = fs.readFileSync(DB_FILE, 'utf-8');
-      db = JSON.parse(content);
-      return db;
-    }
-  } catch (err) {
-    console.error('Error reading db.json, using seed:', err);
-  }
-  db = JSON.parse(JSON.stringify(DEFAULT_DB));
-  return db;
-}
-
 async function saveSingleOrderRecord(cafeId, order, { expectedState } = {}) {
-  if (STORAGE_DRIVER !== 'postgres') {
-    await saveDb();
-    return null;
-  }
   const recordId = `${cafeId}:${String(order.id)}`;
   const stablePosition = Number.isFinite(Date.parse(order?.createdAt)) ? -Date.parse(order.createdAt) : 0;
   const payload = { position: stablePosition, value: JSON.parse(JSON.stringify(order)) };
@@ -1322,9 +1031,6 @@ async function saveSingleOrderRecord(cafeId, order, { expectedState } = {}) {
   });
   await publishCommittedEvent({ ...(outboxSeq ? { sseId: outboxSeq } : {}), eventType: 'order.updated', ...outboxPayload })
     .catch((err) => console.warn('Order status committed; event will retry through the outbox:', err.message));
-  if (runtimeSnapshot && typeof runtimeSnapshot.set === 'function') {
-    runtimeSnapshot.set(`orders\u0000${recordId}`, payload);
-  }
   return outboxSeq;
 }
 
@@ -1584,7 +1290,6 @@ async function persistNewOrderAtomically(cafeId, order, {
     throw err;
   }
   if (persistenceResult.duplicate) return persistenceResult;
-  runtimeSnapshot.set(`orders\u0000${recordId}`, payload);
   await publishCommittedEvent({
     ...(outboxSeq ? { sseId: outboxSeq } : {}),
     eventType: 'order.created',
@@ -1592,28 +1297,6 @@ async function persistNewOrderAtomically(cafeId, order, {
   })
     .catch((err) => console.warn('Order committed; event will retry through the outbox:', err.message));
   return { ...persistenceResult, outboxSeq };
-}
-
-function saveDb(jobPriority = JOB_PRIORITY.cafe_owner) {
-  const write = persistenceQueue.then(async () => {
-    try {
-      db.meta = {
-        lastUpdated: new Date().toISOString(),
-        version: (db.meta?.version || 1) + 1,
-      };
-      if (STORAGE_DRIVER === 'postgres') {
-        runtimeSnapshot = await writeRuntimeState(db, runtimeSnapshot, jobPriority);
-      } else {
-        fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-        fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf-8');
-      }
-    } catch (err) {
-      console.error(`Error saving ${STORAGE_DRIVER} state:`, err);
-      throw err;
-    }
-  });
-  persistenceQueue = write.catch(() => {});
-  return write;
 }
 
 // ============================================================================
@@ -1710,21 +1393,6 @@ async function addSseClient(req, res, context) {
       return;
     }
 
-    if (STORAGE_DRIVER !== 'postgres') {
-      res.write(formatSseMessage({
-        event: 'resync',
-        data: {
-          type: 'resync',
-          action: 'resync',
-          reason: 'outbox_unavailable',
-          lastEventId: parsedLastEvent.seq || null,
-          time: new Date().toISOString(),
-        },
-      }));
-      flushPendingLive();
-      return;
-    }
-
     const replay = await queryOutboxReplay(prisma, {
       lastEventHeader: rawLastEventId,
       lastEventTimestampHeader: rawLastEventTimestamp,
@@ -1757,10 +1425,10 @@ async function addSseClient(req, res, context) {
       if (!sseClients.has(res) || res.destroyed || res.writableEnded) return;
       if (item.id && clientContext.sentEventSeqs.has(item.id)) continue;
       const { sseId: _ignoredSseId, eventId: _ignoredEventId, ...cleanPayload } = item.payload;
-      const eventTimestamp = cleanPayload.createdAt || db?.meta?.lastUpdated || new Date().toISOString();
+      const eventTimestamp = cleanPayload.createdAt || new Date().toISOString();
       const serialized = JSON.stringify({
         type: cleanPayload.type || cleanPayload.action || 'sync',
-        version: db?.meta?.version || Date.now(),
+        version: Date.now(),
         lastUpdated: eventTimestamp,
         createdAt: eventTimestamp,
         ...cleanPayload,
@@ -1790,10 +1458,10 @@ async function addSseClient(req, res, context) {
 function broadcastSyncEvent(payload = {}) {
   const sseId = parseOutboxSeq(payload.sseId ?? payload.seq);
   const { sseId: _ignoredSseId, seq: _ignoredSeq, ...cleanPayload } = payload;
-  const eventTimestamp = cleanPayload.createdAt || db?.meta?.lastUpdated || new Date().toISOString();
+  const eventTimestamp = cleanPayload.createdAt || new Date().toISOString();
   const serialized = JSON.stringify({
     type: cleanPayload.type || cleanPayload.action || 'sync',
-    version: db?.meta?.version || Date.now(),
+    version: Date.now(),
     lastUpdated: eventTimestamp,
     createdAt: eventTimestamp,
     ...cleanPayload,
@@ -1826,7 +1494,7 @@ async function emitRealtimeEvent(payload = {}, {
   publish = false,
 } = {}) {
   let sseId = parseOutboxSeq(payload.sseId ?? payload.seq);
-  if (!sseId && STORAGE_DRIVER === 'postgres') {
+  if (!sseId) {
     try {
       sseId = await insertOutboxEvent(prisma, {
         eventType: eventType || payload.type || payload.action || 'sync.event',
@@ -1939,33 +1607,6 @@ const realtimeRedisSubscriber = subscribeCommittedEvents(async (event) => {
   if (event.cafeId && event.origin !== API_INSTANCE_ID) {
     invalidateCafesDirectoryCache();
     void invalidateCatalogCache([event.cafeId]);
-    const cachedCafe = db?.cafes?.[event.cafeId];
-    if (cachedCafe && event.order?.id) {
-      cachedCafe.orders = Array.isArray(cachedCafe.orders) ? cachedCafe.orders : [];
-      const orderIndex = cachedCafe.orders.findIndex((order) => order.id === event.order.id);
-      if (orderIndex >= 0) cachedCafe.orders[orderIndex] = event.order;
-      else cachedCafe.orders.unshift(event.order);
-    }
-    if (STORAGE_DRIVER === 'postgres' && event.action !== 'new_order' && event.action !== 'order_status_updated') {
-      try {
-        const [coreRow, catalog, appearance] = await Promise.all([
-          prisma.runtimeRecord.findUnique({ where: { collection_recordId: { collection: 'cafes', recordId: event.cafeId } } }),
-          readNormalizedCatalog(prisma, [event.cafeId]),
-          readNormalizedAppearance(prisma, [event.cafeId]),
-        ]);
-        if (coreRow?.payload) {
-          const prior = db?.cafes?.[event.cafeId] || { orders: [], offers: [], customers: [] };
-          db.cafes[event.cafeId] = {
-            ...prior,
-            ...coreRow.payload,
-            menu: catalog.get(event.cafeId) || [],
-            branding: appearance.get(event.cafeId) || coreRow.payload.branding || {},
-          };
-        }
-      } catch (error) {
-        console.warn('Could not refresh committed cafe state from PostgreSQL:', error.message);
-      }
-    }
   }
   if (event.cafeId && (event.state === 'done' || event.state === 'rejected' || event.action === 'order_status_updated' || event.action === 'new_order' || event.eventType === 'order.updated' || event.eventType === 'order.created')) {
     void invalidateCafeReportsCache(event.cafeId);
@@ -1974,7 +1615,6 @@ const realtimeRedisSubscriber = subscribeCommittedEvents(async (event) => {
     void invalidateStudioCache();
     if (['cafe_suspended', 'cafe_reactivated', 'cafe_deleted'].includes(event.action)) {
       if (event.cafeId) {
-        delete db.cafes[event.cafeId];
         void invalidateCafeReportsCache(event.cafeId);
       }
       invalidateCafesDirectoryCache();
@@ -2166,7 +1806,7 @@ const server = http.createServer(async (req, res) => {
           if (result?.token) {
             await customerAuthService.logoutCustomer(result.token).catch(() => {});
           }
-          if (STORAGE_DRIVER === 'postgres' && result?.user?.id) {
+          if (result?.user?.id) {
             await prisma.$executeRawUnsafe(
               `UPDATE customer_accounts SET status = 'blocked', updated_at = NOW() WHERE id = $1`,
               result.user.id,
@@ -2360,63 +2000,20 @@ const server = http.createServer(async (req, res) => {
       const last9 = phone.replace(/[^0-9]/g, '').slice(-9);
       const reqUrl = new URL(req.url, 'http://localhost');
       const includeAllPartners = reqUrl.searchParams.get('includeAll') === 'true';
-      if (STORAGE_DRIVER === 'postgres') {
-        const customerScopeKey = last9 || customer.id;
-        const loyaltyEpoch = await getPlatformCacheVersion('loyalty_programs');
-        const cached = await getCachedCafeReport(
-          `__cust_loyalty__:${customerScopeKey}`,
-          'customer_loyalty',
-          { epoch: loyaltyEpoch, mode: includeAllPartners ? 'all' : 'active' },
-          () => listCustomerLoyaltyCards(prisma, {
-            phoneVariants: phoneVariants.length ? phoneVariants : [phone],
-            includeAllPartners,
-          }),
-          { ttlSeconds: 30 },
-        );
-        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-        return sendJsonWithEtag({ success: true, data: cached.data }, 'private, max-age=15');
-      }
-      const cards = Object.entries(db.cafes || {})
-        .filter(([, cafe]) => {
-          if (includeAllPartners) return true;
-          const custMatch = (cafe.customers || []).find((c) => String(c.phone || '').replace(/[^0-9]/g, '').slice(-9) === last9);
-          return Number(custMatch?.stampsCount || 0) > 0 || Number(custMatch?.ordersCount || 0) > 0;
-        })
-        .map(([id, cafe]) => {
-        const reqOrders = Math.max(2, Math.min(30, Number(cafe.requiredOrdersForReward || 6)));
-        const custMatch = (cafe.customers || []).find((c) => String(c.phone || '').replace(/[^0-9]/g, '').slice(-9) === last9);
-        const stamps = Number(custMatch?.stampsCount || 0);
-        const ordersCount = Number(custMatch?.ordersCount || 0);
-        const unlocked = stamps >= reqOrders;
-        return {
-          cafeId: id,
-          cafeName: cafe.name || '',
-          cafeNameEn: cafe.nameEn || cafe.name || '',
-          location: cafe.location || '',
-          programId: `loy_default_${id}`,
-          title: 'مشروبك القادم مجاناً',
-          titleEn: 'Next Drink Free',
-          rewardType: 'free_item',
-          rewardValue: 0,
-          requiredOrders: reqOrders,
-          currentStamps: stamps,
-          ordersCount,
-          progressCups: unlocked ? reqOrders : stamps,
-          remainingCups: unlocked ? 0 : (reqOrders - stamps),
-          isRewardUnlocked: unlocked,
-        };
-      });
-      return sendJson(res, 200, {
-        success: true,
-        data: {
-          cards,
-          summary: {
-            totalStamps: cards.reduce((s, c) => s + c.currentStamps, 0),
-            unlockedCount: cards.filter((c) => c.isRewardUnlocked).length,
-            activeCardsCount: cards.filter((c) => c.currentStamps > 0).length,
-          },
-        },
-      });
+      const customerScopeKey = last9 || customer.id;
+      const loyaltyEpoch = await getPlatformCacheVersion('loyalty_programs');
+      const cached = await getCachedCafeReport(
+        `__cust_loyalty__:${customerScopeKey}`,
+        'customer_loyalty',
+        { epoch: loyaltyEpoch, mode: includeAllPartners ? 'all' : 'active' },
+        () => listCustomerLoyaltyCards(prisma, {
+          phoneVariants: phoneVariants.length ? phoneVariants : [phone],
+          includeAllPartners,
+        }),
+        { ttlSeconds: 30 },
+      );
+      res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+      return sendJsonWithEtag({ success: true, data: cached.data }, 'private, max-age=15');
     }
     if (pathname === '/api/offers' && method === 'GET') {
       if (!await allowRate(req, `public-offers:${resolveClientIp(req)}`, 60, 60_000)) {
@@ -2453,91 +2050,52 @@ const server = http.createServer(async (req, res) => {
         'public_offers',
         { day: todayCairo, limit, offset, featured: pinnedFeaturedId || '', pinsHash },
         async () => {
-          if (STORAGE_DRIVER === 'postgres') {
-            const rows = await prisma.$queryRawUnsafe(`
-              SELECT
-                o.id,
-                o."cafeId",
-                o.code,
-                o.title,
-                o."titleEn",
-                o.description,
-                o."descriptionEn",
-                o."discountType",
-                o."discountValue",
-                o."requiredCups",
-                o."minOrder",
-                o."maxCap",
-                COALESCE(o."maxPerUser", 1) AS "maxPerUser",
-                o.scope,
-                o."targetCategory",
-                o."targetProductId",
-                o."targetProductName",
-                o."targetAudience",
-                o."validFrom",
-                o."validUntil",
-                o."isActive",
-                o."createdAt",
-                c.name AS "cafeName",
-                c."nameEn" AS "cafeNameEn"
-              FROM cafe_offers o
-              JOIN cafes c ON c.id = o."cafeId"
-              LEFT JOIN unnest($2::text[]) WITH ORDINALITY AS pin(id, pos) ON pin.id = o.id
-              WHERE o."isActive" = TRUE
-                AND COALESCE(o.status, 'active') = 'active'
-                AND COALESCE(o."targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
-                AND (o."validFrom" IS NULL OR o."validFrom" = '' OR o."validFrom" <= $1)
-                AND (o."validUntil" IS NULL OR o."validUntil" = '' OR o."validUntil" >= $1)
-                AND COALESCE(c.is_listed, TRUE) = TRUE
-                AND COALESCE(c.is_test, FALSE) = FALSE
-                AND NOT EXISTS (
-                  SELECT 1 FROM cafe_suspensions cs
-                  WHERE cs.cafe_id = c.id AND cs.lifted_at IS NULL
-                )
-              ORDER BY COALESCE(pin.pos, 2147483647) ASC, o."createdAt" DESC, o.id
-              LIMIT $3 OFFSET $4
-            `, todayCairo, pinnedPriorityIds, limit + 1, offset);
-            const hasMore = rows.length > limit;
-            return {
-              items: hasMore ? rows.slice(0, limit) : rows,
-              pagination: { limit, offset, hasMore },
-            };
-          }
-
-          const publicAudiences = new Set(['all', 'allCustomers', 'all_customers', 'unspecified', '']);
-          const offers = [];
-          for (const [cafeId, cafe] of Object.entries(db.cafes || {})) {
-            for (const offer of cafe.offers || []) {
-              const isActive = offer.isActive === undefined ||
-                offer.isActive === true ||
-                offer.isActive === 1 ||
-                offer.isActive === 'true';
-              if (!isActive) continue;
-              if (offer.status && offer.status !== 'active') continue;
-              if (offer.targetAudience && !publicAudiences.has(offer.targetAudience)) continue;
-              if (offer.validFrom && offer.validFrom > todayCairo) continue;
-              if (offer.validUntil && offer.validUntil < todayCairo) continue;
-              offers.push({
-                ...offer,
-                cafeId,
-                cafeName: cafe.name,
-                cafeNameEn: cafe.nameEn,
-              });
-            }
-          }
-          const pinRankById = new Map(pinnedPriorityIds.map((id, idx) => [id, idx]));
-          offers.sort((left, right) => {
-            if (pinRankById.size > 0) {
-              const lp = pinRankById.has(left.id) ? pinRankById.get(left.id) : 2147483647;
-              const rp = pinRankById.has(right.id) ? pinRankById.get(right.id) : 2147483647;
-              if (lp !== rp) return lp - rp;
-            }
-            return String(right.createdAt || '').localeCompare(String(left.createdAt || ''));
-          });
-          const sliced = offers.slice(offset, offset + limit + 1);
-          const hasMore = sliced.length > limit;
+          const rows = await prisma.$queryRawUnsafe(`
+            SELECT
+              o.id,
+              o."cafeId",
+              o.code,
+              o.title,
+              o."titleEn",
+              o.description,
+              o."descriptionEn",
+              o."discountType",
+              o."discountValue",
+              o."requiredCups",
+              o."minOrder",
+              o."maxCap",
+              COALESCE(o."maxPerUser", 1) AS "maxPerUser",
+              o.scope,
+              o."targetCategory",
+              o."targetProductId",
+              o."targetProductName",
+              o."targetAudience",
+              o."validFrom",
+              o."validUntil",
+              o."isActive",
+              o."createdAt",
+              c.name AS "cafeName",
+              c."nameEn" AS "cafeNameEn"
+            FROM cafe_offers o
+            JOIN cafes c ON c.id = o."cafeId"
+            LEFT JOIN unnest($2::text[]) WITH ORDINALITY AS pin(id, pos) ON pin.id = o.id
+            WHERE o."isActive" = TRUE
+              AND COALESCE(o.status, 'active') = 'active'
+              AND COALESCE(o."targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
+              AND (o."validFrom" IS NULL OR o."validFrom" = '' OR o."validFrom" <= $1)
+              AND (o."validUntil" IS NULL OR o."validUntil" = '' OR o."validUntil" >= $1)
+              AND COALESCE(c.is_listed, TRUE) = TRUE
+              AND COALESCE(c.is_test, FALSE) = FALSE
+              AND NOT EXISTS (
+                SELECT 1 FROM cafe_suspensions cs
+                WHERE cs.cafe_id = c.id AND cs.lifted_at IS NULL
+              )
+            ORDER BY COALESCE(pin.pos, 2147483647) ASC, o."createdAt" DESC, o.id
+            LIMIT $3 OFFSET $4
+          `, todayCairo, pinnedPriorityIds, limit + 1, offset);
+          const hasMore = rows.length > limit;
           return {
-            items: hasMore ? sliced.slice(0, limit) : sliced,
+            items: hasMore ? rows.slice(0, limit) : rows,
             pagination: { limit, offset, hasMore },
           };
         },
@@ -2604,7 +2162,7 @@ const server = http.createServer(async (req, res) => {
 
       if (!account) return sendJson(res, 401, { success: false, error: 'رقم الهاتف أو كلمة المرور غير صحيحة.' });
 
-      if (STORAGE_DRIVER === 'postgres' && account.cafeId) {
+      if (account.cafeId) {
         try {
           const suspended = await prisma.$queryRawUnsafe(
             `SELECT 1 FROM cafe_suspensions WHERE cafe_id = $1 AND lifted_at IS NULL LIMIT 1`,
@@ -2753,9 +2311,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 401, { success: false, error: 'غير مسجل الدخول.' });
       }
       if (session.role === 'cafe_staff') {
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 401, { success: false, error: 'غير مسجل الدخول.' });
-        }
         const authCtx = await getStaffAuthContext(prisma, session.sub, session.cafeId);
         if (!authCtx) {
           return sendJson(res, 401, { success: false, error: 'تم إيقاف الحساب أو انتهت صلاحيته.' });
@@ -2787,9 +2342,6 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/staff/accept-invite' && method === 'POST') {
       if (!await allowRate(req, 'staff-accept-invite', 10, 15 * 60 * 1000)) {
         return sendJson(res, 429, { success: false, error: 'محاولات كثيرة. حاول بعد قليل.' });
-      }
-      if (STORAGE_DRIVER !== 'postgres') {
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
       }
       const body = await parseJsonBody(req);
       const result = await acceptStaffInvitation(prisma, { token: body?.token, password: body?.password });
@@ -2971,7 +2523,6 @@ const server = http.createServer(async (req, res) => {
       let cacheControlHeader = 'public, max-age=60, stale-while-revalidate=300';
       try {
         const cached = await getCachedCafeReport('__public_cafe_directory__', 'cafes_directory_v2', { v: 2, includeMenu, driver: STORAGE_DRIVER }, async () => {
-          if (STORAGE_DRIVER === 'postgres') {
           try {
             const pgCafes = await prisma.$queryRawUnsafe(`
               SELECT
@@ -3086,35 +2637,14 @@ const server = http.createServer(async (req, res) => {
             // Throw out of getCachedCafeReport so transient DB errors never poison the 300s Redis cache.
             throw error;
           }
-        }
-        const cafeEntries = Object.entries(db.cafes || {}).filter(([, cafe]) => isPublicDirectoryCafe(cafe));
-        return cafeEntries.map(([, cafe]) => {
-          const fullMenu = cafe.menu || [];
-          const featuredId = mostOrderedProductIdFromRuntime(cafe);
-          const compactMenu = featuredId
-            ? fullMenu.filter((p) => p.id === featuredId).slice(0, 1)
-            : fullMenu.slice(0, 1);
-          return publicCafe({
-            ...cafe,
-            menuCount: fullMenu.length,
-            menu: includeMenu ? fullMenu : compactMenu,
-            mostOrderedProductId: featuredId,
-          }, true);
-        });
       }, { ttlSeconds: 300 });
         allCafes = Array.isArray(cached.data) ? cached.data : [];
       } catch (err) {
-        if (STORAGE_DRIVER === 'postgres') {
-          res.setHeader('Cache-Control', 'no-store');
-          return sendJson(res, 503, {
-            success: false,
-            error: 'تعذر تحميل دليل الكافيهات حالياً، يرجى المحاولة بعد لحظات.',
-          });
-        }
-        allCafes = Object.values(db.cafes || {})
-          .filter(isPublicDirectoryCafe)
-          .map((cafe) => publicCafe(cafe, false));
-        cacheControlHeader = 'no-store';
+        res.setHeader('Cache-Control', 'no-store');
+        return sendJson(res, 503, {
+          success: false,
+          error: 'تعذر تحميل دليل الكافيهات حالياً، يرجى المحاولة بعد لحظات.',
+        });
       }
       const rawLimit = Number.parseInt(reqUrl.searchParams.get('limit') || '', 10);
       const rawOffset = Number.parseInt(reqUrl.searchParams.get('offset') || '', 10);
@@ -3124,66 +2654,9 @@ const server = http.createServer(async (req, res) => {
       return sendJsonWithEtag({ success: true, data: pagedCafes }, cacheControlHeader);
     }
 
-    async function resolveCafeForRequest(cafeId) {
-      if (Object.hasOwn(db.cafes, cafeId)) return db.cafes[cafeId];
-      if (STORAGE_DRIVER !== 'postgres') return null;
-      try {
-        const rows = await prisma.$queryRawUnsafe(
-          `SELECT id, name, "nameEn", category, location, phone, rating::float AS rating,
-                  COALESCE("isOpen", TRUE) AS "isOpen", COALESCE("statusNote", '') AS "statusNote",
-                  "brandColorHex", "brandFont", COALESCE("requiredOrdersForReward", 6)::int AS "requiredOrdersForReward",
-                  COALESCE(is_listed, TRUE) AS "isListed", COALESCE(is_test, FALSE) AS "isTest",
-                  area_id AS "areaId"
-           FROM cafes WHERE id = $1 LIMIT 1`,
-          cafeId,
-        );
-        const row = rows[0];
-        if (!row) return null;
-        const [catalogs, appearances] = await Promise.all([
-          readNormalizedCatalog(prisma, [cafeId]),
-          readNormalizedAppearance(prisma, [cafeId]),
-        ]);
-        const hydrated = {
-          id: row.id,
-          name: row.name || '',
-          nameEn: row.nameEn || row.name || '',
-          category: row.category || 'مقهى مختص',
-          location: row.location || '',
-          phone: row.phone || '',
-          rating: Number(row.rating ?? 0),
-          reviewsCount: 0,
-          requiredOrdersForReward: Number(row.requiredOrdersForReward || 6),
-          isListed: row.isListed !== false,
-          isTest: row.isTest === true,
-          areaId: row.areaId || null,
-          brandColorHex: row.brandColorHex || '#b96d3c',
-          brandFont: row.brandFont || 'Cairo',
-          menu: catalogs.get(cafeId) || [],
-          branding: appearances.get(cafeId) || {},
-          orders: [],
-          offers: [],
-          customers: [],
-          status: {
-            isOpen: row.isOpen !== false,
-            stateKey: row.isOpen !== false ? 'open' : 'closed',
-            note: row.statusNote || '',
-          },
-        };
-        const memKeys = Object.keys(db.cafes);
-        if (memKeys.length >= 300) {
-          delete db.cafes[memKeys[0]];
-        }
-        db.cafes[cafeId] = hydrated;
-        return hydrated;
-      } catch {
-        return null;
-      }
-    }
-
     async function isCafePubliclyVisible(cafeId, cafe) {
       if (!cafe) return false;
       if (cafe.isListed === false || cafe.isTest === true) return false;
-      if (STORAGE_DRIVER !== 'postgres') return true;
       try {
         const susp = await prisma.$queryRawUnsafe(
           `SELECT 1 FROM cafe_suspensions WHERE cafe_id = $1 AND lifted_at IS NULL LIMIT 1`,
@@ -3271,10 +2744,6 @@ const server = http.createServer(async (req, res) => {
 
       if (subPath === 'settings' && (method === 'GET' || method === 'PUT')) {
         res.setHeader('Cache-Control', 'private, no-store');
-        if (STORAGE_DRIVER !== 'postgres') {
-          if (method === 'GET') return sendJson(res, 200, { success: true, data: {} });
-          return sendJson(res, 503, { success: false, error: 'حفظ الإعدادات يتطلب PostgreSQL.' });
-        }
         if (method === 'GET') {
           const rows = await prisma.$queryRawUnsafe(
             'SELECT settings FROM cafe_owner_settings WHERE cafe_id = $1 LIMIT 1', cafeId,
@@ -3322,37 +2791,31 @@ const server = http.createServer(async (req, res) => {
           const todayCairo = getTodayCairoDate();
           const [catalog, primaryLoyalty, mostOrderedProductId, activeOfferRows, reviewAggRows, rawSettings] = await Promise.all([
             getPublicCatalog(cafeId),
-            STORAGE_DRIVER === 'postgres' ? getPrimaryLoyaltyProgramForCafe(prisma, cafeId).catch(() => null) : Promise.resolve(null),
-            STORAGE_DRIVER === 'postgres'
-              ? getMostOrderedProductsFromPostgres([cafeId]).then((m) => m.get(cafeId) || null)
-              : Promise.resolve(mostOrderedProductIdFromRuntime(cafe)),
-            STORAGE_DRIVER === 'postgres'
-              ? prisma.$queryRawUnsafe(`
-                  SELECT id, "cafeId", code, title, "titleEn", "discountType", "discountValue",
-                         scope, "targetCategory", "targetProductName"
-                  FROM cafe_offers
-                  WHERE "cafeId" = $1
-                    AND "isActive" = TRUE
-                    AND COALESCE(status, 'active') = 'active'
-                    AND COALESCE("requiredCups", 0) = 0
-                    AND COALESCE("discountType", '') <> 'free_item'
-                    AND COALESCE(scope, '') <> 'unspecified'
-                    AND COALESCE("targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
-                    AND ("validFrom" IS NULL OR "validFrom" = '' OR "validFrom" <= $2)
-                    AND ("validUntil" IS NULL OR "validUntil" = '' OR "validUntil" >= $2)
-                  ORDER BY "discountValue" DESC, "createdAt" DESC, id DESC
-                  LIMIT 1
-                `, cafeId, todayCairo).catch(() => [])
-              : Promise.resolve([]),
-            STORAGE_DRIVER === 'postgres'
-              ? prisma.$queryRawUnsafe(
-                  `SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(AVG(rating)::numeric, 1), 0) AS avg_rating
-                   FROM cafe_customer_reviews
-                   WHERE cafe_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE`,
-                  cafeId,
-                ).catch(() => [])
-              : Promise.resolve([]),
-            STORAGE_DRIVER === 'postgres' ? getCafeOrderSettings(cafeId) : Promise.resolve({}),
+            getPrimaryLoyaltyProgramForCafe(prisma, cafeId).catch(() => null),
+            getMostOrderedProductsFromPostgres([cafeId]).then((m) => m.get(cafeId) || null),
+            prisma.$queryRawUnsafe(`
+              SELECT id, "cafeId", code, title, "titleEn", "discountType", "discountValue",
+                     scope, "targetCategory", "targetProductName"
+              FROM cafe_offers
+              WHERE "cafeId" = $1
+                AND "isActive" = TRUE
+                AND COALESCE(status, 'active') = 'active'
+                AND COALESCE("requiredCups", 0) = 0
+                AND COALESCE("discountType", '') <> 'free_item'
+                AND COALESCE(scope, '') <> 'unspecified'
+                AND COALESCE("targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
+                AND ("validFrom" IS NULL OR "validFrom" = '' OR "validFrom" <= $2)
+                AND ("validUntil" IS NULL OR "validUntil" = '' OR "validUntil" >= $2)
+              ORDER BY "discountValue" DESC, "createdAt" DESC, id DESC
+              LIMIT 1
+            `, cafeId, todayCairo).catch(() => []),
+            prisma.$queryRawUnsafe(
+              `SELECT COUNT(*)::int AS cnt, COALESCE(ROUND(AVG(rating)::numeric, 1), 0) AS avg_rating
+               FROM cafe_customer_reviews
+               WHERE cafe_id = $1 AND COALESCE(is_hidden, FALSE) = FALSE`,
+              cafeId,
+            ).catch(() => []),
+            getCafeOrderSettings(cafeId),
           ]);
           const revHead = reviewAggRows[0];
           const computedReviewCount = revHead ? Number(revHead.cnt || 0) : (cafe.reviewsCount || 0);
@@ -3372,19 +2835,15 @@ const server = http.createServer(async (req, res) => {
             orderSettings: toPublicOrderSettings(rawSettings),
           }, true);
         };
-        if (STORAGE_DRIVER === 'postgres') {
-          const cached = await getCachedCafeReport(
-            cafeId,
-            'public_cafe_details_v2',
-            { v: 2 },
-            buildCafeDetail,
-            { ttlSeconds: 30 },
-          );
-          res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-          return sendJsonWithEtag({ success: true, data: cached.data }, 'public, max-age=30, stale-while-revalidate=120');
-        }
-        const payload = await buildCafeDetail();
-        return sendJsonWithEtag({ success: true, data: payload }, 'public, max-age=30, stale-while-revalidate=120');
+        const cached = await getCachedCafeReport(
+          cafeId,
+          'public_cafe_details_v2',
+          { v: 2 },
+          buildCafeDetail,
+          { ttlSeconds: 30 },
+        );
+        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+        return sendJsonWithEtag({ success: true, data: cached.data }, 'public, max-age=30, stale-while-revalidate=120');
       }
 
       // PUT /api/cafes/:cafeId/status
@@ -3748,38 +3207,15 @@ const server = http.createServer(async (req, res) => {
           from: url.searchParams.get('from') || undefined,
           to: url.searchParams.get('to') || undefined,
         };
-        if (STORAGE_DRIVER === 'postgres') {
-          const cached = await getCachedCafeReport(
-            cafeId,
-            'discount_analytics',
-            { driver: STORAGE_DRIVER, ...discountReportOpts },
-            () => getCafeDiscountAnalyticsPostgres(prisma, cafeId, discountReportOpts),
-            { ttlSeconds: 30 },
-          );
-          res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-          return sendJson(res, 200, { success: true, data: cached.data });
-        }
-        const rangeParam = discountReportOpts.range;
-        const fromParam = discountReportOpts.from;
-        const toParam = discountReportOpts.to;
-        const hasDateFilter = Boolean(rangeParam || fromParam || toParam);
-        const resolvedRange = hasDateFilter
-          ? resolveReportDateRange({ range: rangeParam || 'custom', from: fromParam, to: toParam })
-          : null;
-
-        const lines = (cafe.orders || [])
-          .filter((order) => {
-            if (!isCompletedOrder(order)) return false;
-            if (!resolvedRange) return true;
-            const d = extractOrderCairoDate(order);
-            return d >= resolvedRange.from && d <= resolvedRange.to;
-          })
-          .flatMap((order) => (order.itemsDetails || []).map((item) => ({
-            ...item,
-            orderId: order.id,
-            orderDate: extractOrderCairoDate(order),
-          })));
-        return sendJson(res, 200, { success: true, data: summarizeProductDiscountLines(lines) });
+        const cached = await getCachedCafeReport(
+          cafeId,
+          'discount_analytics',
+          { driver: STORAGE_DRIVER, ...discountReportOpts },
+          () => getCafeDiscountAnalyticsPostgres(prisma, cafeId, discountReportOpts),
+          { ttlSeconds: 30 },
+        );
+        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+        return sendJson(res, 200, { success: true, data: cached.data });
       }
 
       // GET /api/cafes/:cafeId/reports/sales (Redis + single-flight cached, canonical Postgres + paginated transactions)
@@ -3803,9 +3239,7 @@ const server = http.createServer(async (req, res) => {
           cafeId,
           'reports_sales',
           { driver: STORAGE_DRIVER, ...reportOpts },
-          () => (STORAGE_DRIVER === 'postgres'
-            ? getCafeSalesReportPostgres(prisma, cafeId, reportOpts)
-            : buildCafeSalesReport(cafe.orders || [], reportOpts)),
+          () => getCafeSalesReportPostgres(prisma, cafeId, reportOpts),
           { ttlSeconds: 30 },
         );
         res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
@@ -3822,44 +3256,24 @@ const server = http.createServer(async (req, res) => {
         const status = url.searchParams.get('status') || url.searchParams.get('filter') || '';
         const period = url.searchParams.get('period') || '';
         const search = url.searchParams.get('search') || '';
-        if (STORAGE_DRIVER === 'postgres') {
-          const { orders: data, totalCount, newOrdersCount } = await loadCafeOrdersFromPostgres(prisma, cafeId, {
-            limit, offset, status, period, search,
-          });
-          res.setHeader('Cache-Control', 'private, no-store');
-          return sendJson(res, 200, { success: true, data, totalCount, newOrdersCount });
-        }
-        let allOrders = cafe.orders || [];
-        const newOrdersCount = allOrders.filter((o) => (o?.state || 'new') === 'new').length;
-        if (status && status !== 'all') {
-          allOrders = allOrders.filter((o) => o.state === status);
-        }
-        if (search.trim()) {
-          const q = search.trim().toLowerCase();
-          allOrders = allOrders.filter((o) =>
-            String(o.id || '').toLowerCase().includes(q) ||
-            String(o.customerName || o.customer || '').toLowerCase().includes(q) ||
-            String(o.customerPhone || '').toLowerCase().includes(q),
-          );
-        }
-        const paged = allOrders.slice(offset, offset + limit);
-        return sendJson(res, 200, { success: true, data: paged, totalCount: allOrders.length, newOrdersCount });
+        const { orders: data, totalCount, newOrdersCount } = await loadCafeOrdersFromPostgres(prisma, cafeId, {
+          limit, offset, status, period, search,
+        });
+        res.setHeader('Cache-Control', 'private, no-store');
+        return sendJson(res, 200, { success: true, data, totalCount, newOrdersCount });
       }
 
       // GET /api/cafes/:cafeId/offers (PostgreSQL + Redis TTL + Real Order Stats)
       if (subPath === 'offers' && method === 'GET') {
-        if (STORAGE_DRIVER === 'postgres') {
-          const cached = await getCachedCafeReport(
-            cafeId,
-            'cafe_offers',
-            {},
-            () => listCafeOffersWithStats(prisma, cafeId, { includeInactive: true }),
-            { ttlSeconds: 45 },
-          );
-          res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-          return sendJson(res, 200, { success: true, data: cached.data });
-        }
-        return sendJson(res, 200, { success: true, data: cafe.offers || [] });
+        const cached = await getCachedCafeReport(
+          cafeId,
+          'cafe_offers',
+          {},
+          () => listCafeOffersWithStats(prisma, cafeId, { includeInactive: true }),
+          { ttlSeconds: 45 },
+        );
+        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+        return sendJson(res, 200, { success: true, data: cached.data });
       }
 
       // POST /api/cafes/:cafeId/offers (Create Offer directly in PostgreSQL, zero saveDb)
@@ -3924,115 +3338,96 @@ const server = http.createServer(async (req, res) => {
 
       // GET /api/cafes/:cafeId/loyalty-programs (Redis TTL cached)
       if (subPath === 'loyalty-programs' && method === 'GET') {
-        if (STORAGE_DRIVER === 'postgres') {
-          const cached = await getCachedCafeReport(
-            cafeId,
-            'cafe_loyalty',
-            {},
-            () => listCafeLoyaltyProgramsWithStats(prisma, cafeId),
-            { ttlSeconds: 45 },
-          );
-          res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-          return sendJson(res, 200, { success: true, data: cached.data });
-        }
-        return sendJson(res, 200, { success: true, data: cafe.loyaltyPrograms || [] });
+        const cached = await getCachedCafeReport(
+          cafeId,
+          'cafe_loyalty',
+          {},
+          () => listCafeLoyaltyProgramsWithStats(prisma, cafeId),
+          { ttlSeconds: 45 },
+        );
+        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+        return sendJson(res, 200, { success: true, data: cached.data });
       }
 
       // POST /api/cafes/:cafeId/loyalty-programs
       if (subPath === 'loyalty-programs' && method === 'POST') {
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const created = await upsertCafeLoyaltyProgram(prisma, cafeId, body);
-          if (created.isPrimary) {
-            cafe.requiredOrdersForReward = created.requiredOrders;
-            await invalidateCatalogCache([cafeId]);
-          }
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'loyalty_updated', program: created },
-            { eventType: 'loyalty.updated', aggregateId: created?.id || cafeId },
-          );
-          return sendJson(res, 201, { success: true, data: created });
+        const created = await upsertCafeLoyaltyProgram(prisma, cafeId, body);
+        if (created.isPrimary) {
+          cafe.requiredOrdersForReward = created.requiredOrders;
+          await invalidateCatalogCache([cafeId]);
         }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'loyalty_updated', program: created },
+          { eventType: 'loyalty.updated', aggregateId: created?.id || cafeId },
+        );
+        return sendJson(res, 201, { success: true, data: created });
       }
 
       // PUT /api/cafes/:cafeId/loyalty-programs/:programId
       const loyPutMatch = subPath.match(/^loyalty-programs\/([a-zA-Z0-9_-]+)$/);
       if (loyPutMatch && (method === 'PUT' || method === 'PATCH')) {
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const updated = await upsertCafeLoyaltyProgram(prisma, cafeId, body, loyPutMatch[1]);
-          if (updated.isPrimary) {
-            cafe.requiredOrdersForReward = updated.requiredOrders;
-            await invalidateCatalogCache([cafeId]);
-          }
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'loyalty_updated', program: updated },
-            { eventType: 'loyalty.updated', aggregateId: loyPutMatch[1] },
-          );
-          return sendJson(res, 200, { success: true, data: updated });
+        const updated = await upsertCafeLoyaltyProgram(prisma, cafeId, body, loyPutMatch[1]);
+        if (updated.isPrimary) {
+          cafe.requiredOrdersForReward = updated.requiredOrders;
+          await invalidateCatalogCache([cafeId]);
         }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'loyalty_updated', program: updated },
+          { eventType: 'loyalty.updated', aggregateId: loyPutMatch[1] },
+        );
+        return sendJson(res, 200, { success: true, data: updated });
       }
 
       // PATCH /api/cafes/:cafeId/loyalty-programs/:programId/toggle
       const loyToggleMatch = subPath.match(/^loyalty-programs\/([a-zA-Z0-9_-]+)\/toggle$/);
       if (loyToggleMatch && (method === 'PATCH' || method === 'POST')) {
-        if (STORAGE_DRIVER === 'postgres') {
-          const updated = await toggleCafeLoyaltyProgram(prisma, cafeId, loyToggleMatch[1]);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'loyalty_updated', program: updated },
-            { eventType: 'loyalty.updated', aggregateId: loyToggleMatch[1] },
-          );
-          return sendJson(res, 200, { success: true, data: updated });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        const updated = await toggleCafeLoyaltyProgram(prisma, cafeId, loyToggleMatch[1]);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'loyalty_updated', program: updated },
+          { eventType: 'loyalty.updated', aggregateId: loyToggleMatch[1] },
+        );
+        return sendJson(res, 200, { success: true, data: updated });
       }
 
       // PATCH /api/cafes/:cafeId/loyalty-programs/:programId/primary
       const loyPrimaryMatch = subPath.match(/^loyalty-programs\/([a-zA-Z0-9_-]+)\/primary$/);
       if (loyPrimaryMatch && (method === 'PATCH' || method === 'POST')) {
-        if (STORAGE_DRIVER === 'postgres') {
-          const updated = await setPrimaryCafeLoyaltyProgram(prisma, cafeId, loyPrimaryMatch[1]);
-          cafe.requiredOrdersForReward = updated.requiredOrders;
-          await invalidateCatalogCache([cafeId]);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'loyalty_updated', program: updated },
-            { eventType: 'loyalty.updated', aggregateId: loyPrimaryMatch[1] },
-          );
-          return sendJson(res, 200, { success: true, data: updated });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        const updated = await setPrimaryCafeLoyaltyProgram(prisma, cafeId, loyPrimaryMatch[1]);
+        cafe.requiredOrdersForReward = updated.requiredOrders;
+        await invalidateCatalogCache([cafeId]);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'loyalty_updated', program: updated },
+          { eventType: 'loyalty.updated', aggregateId: loyPrimaryMatch[1] },
+        );
+        return sendJson(res, 200, { success: true, data: updated });
       }
 
       // DELETE /api/cafes/:cafeId/loyalty-programs/:programId
       const loyDelMatch = subPath.match(/^loyalty-programs\/([a-zA-Z0-9_-]+)$/);
       if (loyDelMatch && method === 'DELETE') {
-        if (STORAGE_DRIVER === 'postgres') {
-          await deleteCafeLoyaltyProgram(prisma, cafeId, loyDelMatch[1]);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCafesDirectoryCache();
-          await emitRealtimeEvent(
-            { cafeId, action: 'loyalty_updated', programId: loyDelMatch[1] },
-            { eventType: 'loyalty.updated', aggregateId: loyDelMatch[1] },
-          );
-          return sendJson(res, 200, { success: true, message: 'Loyalty program deleted' });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        await deleteCafeLoyaltyProgram(prisma, cafeId, loyDelMatch[1]);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCafesDirectoryCache();
+        await emitRealtimeEvent(
+          { cafeId, action: 'loyalty_updated', programId: loyDelMatch[1] },
+          { eventType: 'loyalty.updated', aggregateId: loyDelMatch[1] },
+        );
+        return sendJson(res, 200, { success: true, message: 'Loyalty program deleted' });
       }
 
       // GET /api/cafes/:cafeId/customers (Paginated, Filtered, Real KPIs + short Redis cache)
       if (subPath === 'customers' && method === 'GET') {
-        if (STORAGE_DRIVER === 'postgres') {
-          const url = new URL(req.url, 'http://localhost');
+        const url = new URL(req.url, 'http://localhost');
           const params = parseCustomerQueryParams(url.searchParams);
           if (url.searchParams.get('export') === '1') {
             const items = await exportCafeCustomers(prisma, cafeId, params);
@@ -4062,23 +3457,18 @@ const server = http.createServer(async (req, res) => {
             summary,
             pagination: pageData.pagination,
           });
-        }
-        return sendJson(res, 200, { success: true, data: cafe.customers || [] });
       }
 
       // POST /api/cafes/:cafeId/customers (Create Customer in PostgreSQL)
       if (subPath === 'customers' && method === 'POST') {
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const created = await createCafeCustomer(prisma, cafeId, body);
-          await invalidateCafeReportsCache(cafeId);
-          await emitRealtimeEvent(
-            { cafeId, action: 'customer_created', customer: created },
-            { eventType: 'customer.created', aggregateId: created?.id || cafeId },
-          );
-          return sendJson(res, 201, { success: true, data: created });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required for customer creation.' });
+        const created = await createCafeCustomer(prisma, cafeId, body);
+        await invalidateCafeReportsCache(cafeId);
+        await emitRealtimeEvent(
+          { cafeId, action: 'customer_created', customer: created },
+          { eventType: 'customer.created', aggregateId: created?.id || cafeId },
+        );
+        return sendJson(res, 201, { success: true, data: created });
       }
 
       // POST /api/cafes/:cafeId/customers/discounts (Targeted Discount / Re-engagement)
@@ -4086,17 +3476,14 @@ const server = http.createServer(async (req, res) => {
         const permCtx = await requireCafePermission(req, res, cafeId, 'customers');
         if (!permCtx) return;
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const result = await applyCafeCustomerDiscount(prisma, cafeId, body);
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCustomerPersonalDiscountCache(result?.phone || body?.phone || null);
-          await emitRealtimeEvent(
-            { cafeId, action: 'customer_discounts_updated', ...result },
-            { eventType: 'customer.discounts_updated', aggregateId: cafeId },
-          );
-          return sendJson(res, 200, { success: true, data: result });
-        }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required for customer discounts.' });
+        const result = await applyCafeCustomerDiscount(prisma, cafeId, body);
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCustomerPersonalDiscountCache(result?.phone || body?.phone || null);
+        await emitRealtimeEvent(
+          { cafeId, action: 'customer_discounts_updated', ...result },
+          { eventType: 'customer.discounts_updated', aggregateId: cafeId },
+        );
+        return sendJson(res, 200, { success: true, data: result });
       }
 
       // GET /api/cafes/:cafeId/customers/:customerId/orders (Real Recent Orders for this Cafe Only)
@@ -4104,9 +3491,6 @@ const server = http.createServer(async (req, res) => {
       if (custOrdersMatch && method === 'GET') {
         if (!await requireCafeOwner(req, res, cafeId)) return;
         res.setHeader('Cache-Control', 'private, no-store');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: [] });
-        }
         let customerId = custOrdersMatch[1];
         try { customerId = decodeURIComponent(customerId); } catch (_) {}
         const url = new URL(req.url, 'http://localhost');
@@ -4118,9 +3502,6 @@ const server = http.createServer(async (req, res) => {
       // DELETE /api/cafes/:cafeId/customers/:customerId/discount (Remove Active Discount)
       const custDiscountDelMatch = subPath.match(/^customers\/([^/]+)\/discount$/);
       if (custDiscountDelMatch && method === 'DELETE') {
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
-        }
         let customerId = custDiscountDelMatch[1];
         try { customerId = decodeURIComponent(customerId); } catch (_) {}
         const updated = await removeCafeCustomerDiscount(prisma, cafeId, customerId);
@@ -4142,44 +3523,33 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { success: false, error: `Cafe with id ${cafeId} not found` });
         }
         const todayCairo = getTodayCairoDate();
-        if (STORAGE_DRIVER === 'postgres') {
-          const cached = await getCachedCafeReport(
-            cafeId,
-            'public_cafe_offers',
-            { day: todayCairo },
-            async () => {
-              const rows = await prisma.$queryRawUnsafe(`
-                SELECT
-                  o.id, o."cafeId", o.code, o.title, o."titleEn", o.description, o."descriptionEn",
-                  o."discountType", o."discountValue", o."requiredCups", o."minOrder", o."maxCap",
-                  COALESCE(o."maxPerUser", 1) AS "maxPerUser", o.scope, o."targetCategory",
-                  o."targetProductId", o."targetProductName", o."targetAudience",
-                  o."validFrom", o."validUntil", o."isActive", o."createdAt"
-                FROM cafe_offers o
-                WHERE o."cafeId" = $1
-                  AND o."isActive" = TRUE
-                  AND COALESCE(o.status, 'active') = 'active'
-                  AND COALESCE(o."targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
-                  AND (o."validFrom" IS NULL OR o."validFrom" = '' OR o."validFrom" <= $2)
-                  AND (o."validUntil" IS NULL OR o."validUntil" = '' OR o."validUntil" >= $2)
-                ORDER BY o."createdAt" DESC, o.id DESC
-              `, cafeId, todayCairo);
-              return rows;
-            },
-            { ttlSeconds: 45 },
-          );
-          res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
-          return sendJsonWithEtag({ success: true, data: Array.isArray(cached.data) ? cached.data : [] }, 'public, max-age=30, stale-while-revalidate=60');
-        }
-        const publicAudiences = new Set(['all', 'allCustomers', 'all_customers', 'unspecified', '']);
-        const list = (cafe.offers || []).filter((o) =>
-          o.isActive !== false &&
-          (!o.status || o.status === 'active') &&
-          (!o.targetAudience || publicAudiences.has(o.targetAudience)) &&
-          (!o.validFrom || o.validFrom <= todayCairo) &&
-          (!o.validUntil || o.validUntil >= todayCairo),
+        const cached = await getCachedCafeReport(
+          cafeId,
+          'public_cafe_offers',
+          { day: todayCairo },
+          async () => {
+            const rows = await prisma.$queryRawUnsafe(`
+              SELECT
+                o.id, o."cafeId", o.code, o.title, o."titleEn", o.description, o."descriptionEn",
+                o."discountType", o."discountValue", o."requiredCups", o."minOrder", o."maxCap",
+                COALESCE(o."maxPerUser", 1) AS "maxPerUser", o.scope, o."targetCategory",
+                o."targetProductId", o."targetProductName", o."targetAudience",
+                o."validFrom", o."validUntil", o."isActive", o."createdAt"
+              FROM cafe_offers o
+              WHERE o."cafeId" = $1
+                AND o."isActive" = TRUE
+                AND COALESCE(o.status, 'active') = 'active'
+                AND COALESCE(o."targetAudience", 'allCustomers') IN ('all', 'allCustomers', 'all_customers', 'unspecified', '')
+                AND (o."validFrom" IS NULL OR o."validFrom" = '' OR o."validFrom" <= $2)
+                AND (o."validUntil" IS NULL OR o."validUntil" = '' OR o."validUntil" >= $2)
+              ORDER BY o."createdAt" DESC, o.id DESC
+            `, cafeId, todayCairo);
+            return rows;
+          },
+          { ttlSeconds: 45 },
         );
-        return sendJson(res, 200, { success: true, data: list });
+        res.setHeader('X-Cache', cached.cacheHit ? `HIT-${cached.source}` : 'MISS');
+        return sendJsonWithEtag({ success: true, data: Array.isArray(cached.data) ? cached.data : [] }, 'public, max-age=30, stale-while-revalidate=60');
       }
 
       // POST /api/cafes/:cafeId/offers/validate (Constant-response & constant-time promo code validation to prevent code enumeration)
@@ -4203,22 +3573,18 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { success: false, error: GENERIC_PROMO_ERROR });
         }
         try {
-          let pricingMenu = cafe.menu || [];
-          let pricingOffers = Array.isArray(cafe.offers) ? cafe.offers : [];
-          if (STORAGE_DRIVER === 'postgres') {
-            const [loadedMenu, cachedOffers] = await Promise.all([
-              getPricingCatalog(cafeId),
-              getCachedCafeReport(
-                cafeId,
-                'active_offers_pricing',
-                {},
-                () => listCafeOffersWithStats(prisma, cafeId, { includeInactive: false }),
-                { ttlSeconds: 60 },
-              ),
-            ]);
-            pricingMenu = loadedMenu;
-            pricingOffers = Array.isArray(cachedOffers.data) ? cachedOffers.data : [];
-          }
+          const [loadedMenu, cachedOffers] = await Promise.all([
+            getPricingCatalog(cafeId),
+            getCachedCafeReport(
+              cafeId,
+              'active_offers_pricing',
+              {},
+              () => listCafeOffersWithStats(prisma, cafeId, { includeInactive: false }),
+              { ttlSeconds: 60 },
+            ),
+          ]);
+          const pricingMenu = loadedMenu;
+          const pricingOffers = Array.isArray(cachedOffers.data) ? cachedOffers.data : [];
           const matched = pricingOffers.find((o) =>
             o.isActive !== false && (
               (o.code && o.code.toUpperCase() === code.toUpperCase()) ||
@@ -4231,7 +3597,7 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 400, { success: false, error: GENERIC_PROMO_ERROR });
           }
           const phoneVariants = customerPhoneLookupVariants(customer.phoneNumber || '');
-          const customerStats = STORAGE_DRIVER === 'postgres' && phoneVariants.length
+          const customerStats = phoneVariants.length
             ? await getCustomerCafeOfferEligibilityStats(prisma, { cafeId, phoneVariants, offerId: matched.id })
             : null;
           const pricingCafe = { ...cafe, menu: pricingMenu, offers: pricingOffers };
@@ -4281,9 +3647,6 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 404, { success: false, error: `Cafe with id ${cafeId} not found` });
         }
         res.setHeader('Cache-Control', 'public, max-age=60');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { reviewCount: cafe.reviewsCount || 0, averageRating: cafe.rating || 0, comments: [] } });
-        }
         const cached = await getCachedCafeReport(
           cafeId,
           'public_reviews',
@@ -4370,9 +3733,6 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { success: false, error: 'عرض فريق العمل متاح للمالك أو مدير الفرع فقط.' });
         }
         res.setHeader('Cache-Control', 'private, no-store');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { items: [], summary: { totalCount: 0, activeCount: 0, invitedCount: 0, suspendedCount: 0 }, pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 } } });
-        }
         const url = new URL(req.url, 'http://localhost');
         const data = await listCafeStaff(prisma, cafeId, {
           status: url.searchParams.get('status') || 'all',
@@ -4387,9 +3747,6 @@ const server = http.createServer(async (req, res) => {
       if (subPath === 'staff' && method === 'POST') {
         const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
         if (!permCtx) return;
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
-        }
         const body = await parseJsonBody(req);
         const result = await createOrInviteCafeStaff(prisma, cafeId, body, {
           userId: permCtx.sub,
@@ -4408,9 +3765,6 @@ const server = http.createServer(async (req, res) => {
       if (staffItemMatch && (method === 'PATCH' || method === 'PUT')) {
         const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
         if (!permCtx) return;
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
-        }
         let staffId = staffItemMatch[1];
         try { staffId = decodeURIComponent(staffId); } catch (_) {}
         const body = await parseJsonBody(req);
@@ -4430,9 +3784,6 @@ const server = http.createServer(async (req, res) => {
       if (staffItemMatch && method === 'DELETE') {
         const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
         if (!permCtx) return;
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
-        }
         let staffId = staffItemMatch[1];
         try { staffId = decodeURIComponent(staffId); } catch (_) {}
         const result = await removeCafeStaff(prisma, cafeId, staffId, {
@@ -4456,9 +3807,6 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { success: false, error: 'سجل نشاط الفريق متاح للمالك أو مدير الفرع فقط.' });
         }
         res.setHeader('Cache-Control', 'private, no-store');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { items: [] } });
-        }
         let staffId = staffActivityMatch[1];
         try { staffId = decodeURIComponent(staffId); } catch (_) {}
         const url = new URL(req.url, 'http://localhost');
@@ -4476,9 +3824,6 @@ const server = http.createServer(async (req, res) => {
         const permCtx = await requireCafePermission(req, res, cafeId, 'payroll');
         if (!permCtx) return;
         res.setHeader('Cache-Control', 'private, no-store');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { month: '', ordersCount: 0, netSales: 0, cashSales: 0, onlineSales: 0, totalDiscounts: 0, commissionRate: 0, fixedFeePerOrder: 0, monthlySubscriptionFee: 0, platformCommission: 0, cafeNetEarnings: 0, outstandingPlatformDue: 0 } });
-        }
         const url = new URL(req.url, 'http://localhost');
         const monthParam = url.searchParams.get('month') || '';
         const cached = await getCachedCafeReport(
@@ -4496,9 +3841,6 @@ const server = http.createServer(async (req, res) => {
         const permCtx = await requireCafePermission(req, res, cafeId, 'payroll');
         if (!permCtx) return;
         res.setHeader('Cache-Control', 'private, max-age=15');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { month: '', items: [], pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 } } });
-        }
         const url = new URL(req.url, 'http://localhost');
         const opts = {
           month: url.searchParams.get('month') || '',
@@ -4520,9 +3862,6 @@ const server = http.createServer(async (req, res) => {
         const permCtx = await requireCafePermission(req, res, cafeId, 'payroll');
         if (!permCtx) return;
         res.setHeader('Cache-Control', 'private, max-age=20');
-        if (STORAGE_DRIVER !== 'postgres') {
-          return sendJson(res, 200, { success: true, data: { items: [] } });
-        }
         const url = new URL(req.url, 'http://localhost');
         const opts = {
           page: url.searchParams.get('page') || 1,
@@ -4561,19 +3900,9 @@ const server = http.createServer(async (req, res) => {
         const tags = Array.isArray(body.tags)
           ? body.tags.filter((tag) => typeof tag === 'string').slice(0, 10).map((tag) => tag.slice(0, 80))
           : [];
-        let order = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          order = await findOrderForCustomerReview(prisma, cafeId, { orderId, customer });
-          if (!order && (!orderId || orderId.startsWith('direct_'))) {
-            return sendJson(res, 409, { success: false, error: 'يمكنك تقييم الكافيه بعد استلام طلب مكتمل واحد على الأقل منه.' });
-          }
-        } else {
-          for (const candidate of cafe.orders || []) {
-            if (candidate.id === orderId || candidate.id === `#${orderId}` || `#${candidate.id}` === orderId) {
-              order = candidate;
-              break;
-            }
-          }
+        const order = await findOrderForCustomerReview(prisma, cafeId, { orderId, customer });
+        if (!order && (!orderId || orderId.startsWith('direct_'))) {
+          return sendJson(res, 409, { success: false, error: 'يمكنك تقييم الكافيه بعد استلام طلب مكتمل واحد على الأقل منه.' });
         }
         if (!order) return sendJson(res, 404, { success: false, error: 'الطلب غير موجود.' });
         if (!isCustomerOrderOwnedBy(order, customer)) {
@@ -4631,52 +3960,49 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 429, { success: false, error: 'Too many stamp requests. Please wait a minute.' });
         }
         const body = await parseJsonBody(req);
-        if (STORAGE_DRIVER === 'postgres') {
-          const addedCups = Math.max(1, Math.min(50, parseInt(body?.cups, 10) || 1));
-          const cust = await recordCafeStampInDb(prisma, cafeId, {
-            phone: body?.phone || '',
-            cups: addedCups,
-            customerName: body?.customerName || '',
-          });
-          if (cust?.id) {
-            await recordLoyaltyLedgerEntry(prisma, {
-              cafeId,
-              customerId: cust.id,
-              eventType: 'earn_counter',
-              deltaStamps: addedCups,
-              note: 'Counter QR stamp recorded',
-            }).catch(() => {});
-            const primaryProg = await getPrimaryLoyaltyProgramForCafe(prisma, cafeId).catch(() => null);
-            const reqOrders = Number(primaryProg?.requiredOrders || cafe.requiredOrdersForReward || 6);
-            if (Number(cust.stampsCount || 0) >= reqOrders) {
-              const accRows = await prisma.$queryRawUnsafe(
-                `SELECT id FROM customer_accounts WHERE right(regexp_replace(COALESCE(phone_number, ''), '[^0-9]', '', 'g'), 9) = $1 LIMIT 1`,
-                String(cust.phone || '').replace(/[^0-9]/g, '').slice(-9),
-              ).catch(() => []);
-              if (accRows[0]?.id) {
-                void enqueueLoyaltyNotificationJob({
-                  customerId: accRows[0].id,
-                  cafeId,
-                  cafeName: cafe.name,
-                  cafeNameEn: cafe.nameEn,
-                  rewardTitle: primaryProg?.title || '',
-                  rewardTitleEn: primaryProg?.titleEn || '',
-                  stampsCount: Number(cust.stampsCount || 0),
-                  requiredOrders: reqOrders,
-                  eventType: 'unlocked',
-                });
-              }
+        const addedCups = Math.max(1, Math.min(50, parseInt(body?.cups, 10) || 1));
+        const cust = await recordCafeStampInDb(prisma, cafeId, {
+          phone: body?.phone || '',
+          cups: addedCups,
+          customerName: body?.customerName || '',
+        });
+        if (cust?.id) {
+          await recordLoyaltyLedgerEntry(prisma, {
+            cafeId,
+            customerId: cust.id,
+            eventType: 'earn_counter',
+            deltaStamps: addedCups,
+            note: 'Counter QR stamp recorded',
+          }).catch(() => {});
+          const primaryProg = await getPrimaryLoyaltyProgramForCafe(prisma, cafeId).catch(() => null);
+          const reqOrders = Number(primaryProg?.requiredOrders || cafe.requiredOrdersForReward || 6);
+          if (Number(cust.stampsCount || 0) >= reqOrders) {
+            const accRows = await prisma.$queryRawUnsafe(
+              `SELECT id FROM customer_accounts WHERE right(regexp_replace(COALESCE(phone_number, ''), '[^0-9]', '', 'g'), 9) = $1 LIMIT 1`,
+              String(cust.phone || '').replace(/[^0-9]/g, '').slice(-9),
+            ).catch(() => []);
+            if (accRows[0]?.id) {
+              void enqueueLoyaltyNotificationJob({
+                customerId: accRows[0].id,
+                cafeId,
+                cafeName: cafe.name,
+                cafeNameEn: cafe.nameEn,
+                rewardTitle: primaryProg?.title || '',
+                rewardTitleEn: primaryProg?.titleEn || '',
+                stampsCount: Number(cust.stampsCount || 0),
+                requiredOrders: reqOrders,
+                eventType: 'unlocked',
+              });
             }
           }
-          await invalidateCafeReportsCache(cafeId);
-          invalidateCustomerLoyaltyCache(cust?.phone || body.phone || null);
-          await emitRealtimeEvent(
-            { cafeId, action: 'stamp_recorded', customer: cust },
-            { eventType: 'stamp.recorded', aggregateId: cust?.id || cafeId },
-          );
-          return sendJson(res, 200, { success: true, data: cust });
         }
-        return sendJson(res, 400, { success: false, error: 'PostgreSQL storage is required.' });
+        await invalidateCafeReportsCache(cafeId);
+        invalidateCustomerLoyaltyCache(cust?.phone || body.phone || null);
+        await emitRealtimeEvent(
+          { cafeId, action: 'stamp_recorded', customer: cust },
+          { eventType: 'stamp.recorded', aggregateId: cust?.id || cafeId },
+        );
+        return sendJson(res, 200, { success: true, data: cust });
       }
     }
 
@@ -4738,26 +4064,6 @@ const server = http.createServer(async (req, res) => {
       }
       res.setHeader('Cache-Control', 'private, max-age=15');
       const todayCairo = getTodayCairoDate();
-      if (STORAGE_DRIVER !== 'postgres') {
-        const publicAudiences = new Set(['all', 'allCustomers', 'all_customers', 'unspecified', '']);
-        const publicOffers = (cafe.offers || []).filter((o) =>
-          o.isActive !== false &&
-          (!o.status || o.status === 'active') &&
-          (!o.targetAudience || publicAudiences.has(o.targetAudience)) &&
-          (!o.validFrom || o.validFrom <= todayCairo) &&
-          (!o.validUntil || o.validUntil >= todayCairo),
-        );
-        return sendJson(res, 200, {
-          success: true,
-          data: {
-            isOpen: cafe.status?.isOpen !== false,
-            orderSettings: toPublicOrderSettings(cafe.orderSettings || {}),
-            publicOffers,
-            loyaltyCard: null,
-            personalDiscount: null,
-          },
-        });
-      }
       const phone = customer ? normalizeOwnerPhone(customer.phoneNumber || '') : '';
       const phoneVariants = phone ? customerPhoneLookupVariants(phone) : [];
       const customerScope = customer ? (customerCacheKeyFromPhone(phone) || customer.id) : null;
@@ -4851,9 +4157,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 429, { success: false, error: 'Too many requests.' });
       }
       res.setHeader('Cache-Control', 'private, max-age=15');
-      if (STORAGE_DRIVER !== 'postgres') {
-        return sendJson(res, 200, { success: true, data: null });
-      }
       const customerScope = customerCacheKeyFromPhone(customer.phoneNumber) || customer.id;
       const pdEpoch = await getPlatformCacheVersion('personal_discounts');
       const cached = await getCachedCafeReport(
@@ -4959,45 +4262,43 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 409, { success: false, error: 'هذا الكافيه مغلق حالياً ولا يستقبل طلبات جديدة.' });
           }
         }
-        if (STORAGE_DRIVER === 'postgres') {
-          const gateCheck = await getCachedCafeReport(
-            targetCafeId,
-            'checkout_cafe_gate',
-            {},
-            async () => {
-              const [suspRows, cafeRows] = await Promise.all([
-                prisma.$queryRawUnsafe(
-                  `SELECT 1 FROM cafe_suspensions WHERE cafe_id = $1 AND lifted_at IS NULL LIMIT 1`,
-                  targetCafeId,
-                ).catch(() => []),
-                prisma.$queryRawUnsafe(
-                  `SELECT COALESCE("isOpen", TRUE) AS "isOpen",
-                          COALESCE(is_listed, TRUE) AS "isListed",
-                          COALESCE(is_test, FALSE) AS "isTest"
-                   FROM cafes WHERE id = $1 LIMIT 1`,
-                  targetCafeId,
-                ).catch(() => []),
-              ]);
-              const row = cafeRows[0];
-              return {
-                suspended: suspRows.length > 0,
-                isOpen: row ? row.isOpen !== false : true,
-                isListed: row ? row.isListed !== false : true,
-                isTest: row ? row.isTest === true : false,
-              };
-            },
-            { ttlSeconds: 15 },
-          );
-          if (gateCheck.data?.suspended) {
-            return sendJson(res, 403, { success: false, error: 'هذا الكافيه متوقف مؤقتاً عن استقبال الطلبات.' });
+        const gateCheck = await getCachedCafeReport(
+          targetCafeId,
+          'checkout_cafe_gate',
+          {},
+          async () => {
+            const [suspRows, cafeRows] = await Promise.all([
+              prisma.$queryRawUnsafe(
+                `SELECT 1 FROM cafe_suspensions WHERE cafe_id = $1 AND lifted_at IS NULL LIMIT 1`,
+                targetCafeId,
+              ).catch(() => []),
+              prisma.$queryRawUnsafe(
+                `SELECT COALESCE("isOpen", TRUE) AS "isOpen",
+                        COALESCE(is_listed, TRUE) AS "isListed",
+                        COALESCE(is_test, FALSE) AS "isTest"
+                 FROM cafes WHERE id = $1 LIMIT 1`,
+                targetCafeId,
+              ).catch(() => []),
+            ]);
+            const row = cafeRows[0];
+            return {
+              suspended: suspRows.length > 0,
+              isOpen: row ? row.isOpen !== false : true,
+              isListed: row ? row.isListed !== false : true,
+              isTest: row ? row.isTest === true : false,
+            };
+          },
+          { ttlSeconds: 15 },
+        );
+        if (gateCheck.data?.suspended) {
+          return sendJson(res, 403, { success: false, error: 'هذا الكافيه متوقف مؤقتاً عن استقبال الطلبات.' });
+        }
+        if (!isPosOrder) {
+          if (gateCheck.data?.isListed === false || gateCheck.data?.isTest === true) {
+            return sendJson(res, 404, { success: false, error: `Target cafe ${targetCafeId} not found` });
           }
-          if (!isPosOrder) {
-            if (gateCheck.data?.isListed === false || gateCheck.data?.isTest === true) {
-              return sendJson(res, 404, { success: false, error: `Target cafe ${targetCafeId} not found` });
-            }
-            if (gateCheck.data?.isOpen === false) {
-              return sendJson(res, 409, { success: false, error: 'هذا الكافيه مغلق حالياً ولا يستقبل طلبات جديدة.' });
-            }
+          if (gateCheck.data?.isOpen === false) {
+            return sendJson(res, 409, { success: false, error: 'هذا الكافيه مغلق حالياً ولا يستقبل طلبات جديدة.' });
           }
         }
 
@@ -5087,29 +4388,11 @@ const server = http.createServer(async (req, res) => {
               ? (customerPhoneLookupVariants(eligibilityPhone).length ? customerPhoneLookupVariants(eligibilityPhone) : [eligibilityPhone])
               : [];
             if (phoneVariants.length) {
-              if (STORAGE_DRIVER === 'postgres') {
-                customerStatsForOffer = await getCustomerCafeOfferEligibilityStats(prisma, {
-                  cafeId: targetCafeId,
-                  phoneVariants,
-                  offerId: matchedCandidate.id,
-                });
-              } else {
-                const matchingOrders = (cafe.orders || []).filter((ord) => {
-                  if (['cancelled', 'canceled', 'rejected'].includes(String(ord.state || '').toLowerCase())) return false;
-                  const ordPhone = String(ord.customerPhone || ord.phone || '').trim();
-                  return ordPhone && phoneVariants.includes(ordPhone);
-                });
-                const lastMs = matchingOrders.reduce((maxMs, ord) => {
-                  const ms = new Date(ord.createdAt || 0).getTime();
-                  return Number.isFinite(ms) && ms > maxMs ? ms : maxMs;
-                }, 0);
-                customerStatsForOffer = {
-                  ordersCount: matchingOrders.length,
-                  totalSpent: matchingOrders.reduce((s, ord) => s + Number(ord.total || 0), 0),
-                  lastOrderAt: lastMs > 0 ? new Date(lastMs).toISOString() : null,
-                  offerUsageCount: matchingOrders.filter((ord) => ord.offerId === matchedCandidate.id).length,
-                };
-              }
+              customerStatsForOffer = await getCustomerCafeOfferEligibilityStats(prisma, {
+                cafeId: targetCafeId,
+                phoneVariants,
+                offerId: matchedCandidate.id,
+              });
             }
           }
         }
@@ -5154,7 +4437,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (requestedDiscountSource === 'loyalty') {
-          if (STORAGE_DRIVER !== 'postgres' || !customerPhone) {
+          if (!customerPhone) {
             return sendJson(res, 400, { success: false, error: 'مكافآت الولاء غير متاحة لهذا الطلب.' });
           }
           const program = await getPrimaryLoyaltyProgramForCafe(prisma, targetCafeId, {
@@ -5188,7 +4471,7 @@ const server = http.createServer(async (req, res) => {
           calculated.appliedOfferCode = null;
           calculated.appliedOfferId = program.id;
         } else if (requestedDiscountSource === 'personal') {
-          if (STORAGE_DRIVER !== 'postgres' || !customerPhone) {
+          if (!customerPhone) {
             return sendJson(res, 400, { success: false, error: 'الخصم الخاص غير متاح حالياً.' });
           }
           const personalDiscount = await getCustomerPersonalDiscountForCafe(prisma, targetCafeId, customerPhone);
@@ -5223,7 +4506,7 @@ const server = http.createServer(async (req, res) => {
           calculated.discountReason = personalDiscount.discountTitle || personalDiscount.discount;
           calculated.appliedOfferCode = null;
           calculated.appliedOfferId = null;
-        } else if (calculated.appliedOffer && STORAGE_DRIVER === 'postgres') {
+        } else if (calculated.appliedOffer) {
           if (Number(calculated.appliedOffer.requiredCups || 0) > 0) {
             const reqCups = Number(calculated.appliedOffer.requiredCups);
             const phoneVariants = customerPhoneLookupVariants(customerPhone);
@@ -5233,12 +4516,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         // L4 Logic Fix: enforce cafe_owner_settings via Redis cache
-        const [cafeSettings, cachedBillingContract] = STORAGE_DRIVER === 'postgres'
-          ? await Promise.all([
-              getCafeOrderSettings(targetCafeId),
-              getCafeBillingContractCached(targetCafeId),
-            ])
-          : [{}, { commissionBps: 0, fixedFeePiasters: '0' }];
+        const [cafeSettings, cachedBillingContract] = await Promise.all([
+          getCafeOrderSettings(targetCafeId),
+          getCafeBillingContractCached(targetCafeId),
+        ]);
 
         // Validate paymentMethod strictly (never trust client claiming online Visa payment without gateway verification)
         const rawPaymentMethod = typeof body.paymentMethod === 'string' ? body.paymentMethod.trim().toLowerCase() : '';
@@ -5320,75 +4601,68 @@ const server = http.createServer(async (req, res) => {
         };
 
         let newOrderOutboxSeq = null;
-        if (STORAGE_DRIVER === 'postgres') {
-          let persistenceResult;
-          try {
-            persistenceResult = await persistNewOrderAtomically(targetCafeId, newOrder, {
-              personalDiscountId: personalDiscountToConsumeId,
-              stampRedemption,
-              loyaltyRedemption,
-              offerMaxUses: calculated.appliedOffer?.maxUses || 0,
-              offerMaxPerUser: calculated.appliedOffer?.maxPerUser || 0,
-              enforceSingleActiveOrder: body.orderType !== 'pos',
-              billingContract: cachedBillingContract,
-              expectedCustomerId: customer?.id || null,
-              expectedCustomerPhone: customerPhone || null,
-              isPosOrder,
-            });
-          } catch (err) {
-            if (err?.isOfferValidationError) {
-              await waitMinimumElapsed(orderStartedAt);
-              return sendJson(res, 400, { success: false, error: GENERIC_PROMO_ERROR });
-            }
-            throw err;
+        let persistenceResult;
+        try {
+          persistenceResult = await persistNewOrderAtomically(targetCafeId, newOrder, {
+            personalDiscountId: personalDiscountToConsumeId,
+            stampRedemption,
+            loyaltyRedemption,
+            offerMaxUses: calculated.appliedOffer?.maxUses || 0,
+            offerMaxPerUser: calculated.appliedOffer?.maxPerUser || 0,
+            enforceSingleActiveOrder: body.orderType !== 'pos',
+            billingContract: cachedBillingContract,
+            expectedCustomerId: customer?.id || null,
+            expectedCustomerPhone: customerPhone || null,
+            isPosOrder,
+          });
+        } catch (err) {
+          if (err?.isOfferValidationError) {
+            await waitMinimumElapsed(orderStartedAt);
+            return sendJson(res, 400, { success: false, error: GENERIC_PROMO_ERROR });
           }
-          if (persistenceResult.duplicate) {
-            await setCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey, persistenceResult.order);
-            return sendJson(res, 200, { success: true, data: persistenceResult.order, duplicate: true });
-          }
-          newOrderOutboxSeq = persistenceResult.outboxSeq || null;
-          await setCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey, newOrder);
-          await invalidateCafeReportsCache(targetCafeId)
-            .catch((err) => console.warn('Order committed; report cache invalidation will expire by TTL:', err.message));
-          await invalidateCustomerLoyaltyCache(customerPhone);
-          if (personalDiscountToConsumeId) {
-            invalidateCustomerPersonalDiscountCache(customerPhone);
-          }
+          throw err;
+        }
+        if (persistenceResult.duplicate) {
+          await setCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey, persistenceResult.order);
+          return sendJson(res, 200, { success: true, data: persistenceResult.order, duplicate: true });
+        }
+        newOrderOutboxSeq = persistenceResult.outboxSeq || null;
+        await setCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey, newOrder);
+        await invalidateCafeReportsCache(targetCafeId)
+          .catch((err) => console.warn('Order committed; report cache invalidation will expire by TTL:', err.message));
+        await invalidateCustomerLoyaltyCache(customerPhone);
+        if (personalDiscountToConsumeId) {
+          invalidateCustomerPersonalDiscountCache(customerPhone);
+        }
 
-          if (customer?.id) {
-            if (loyaltyRedemption) {
+        if (customer?.id) {
+          if (loyaltyRedemption) {
+            void enqueueLoyaltyNotificationJob({
+              customerId: customer.id,
+              cafeId: targetCafeId,
+              cafeName: cafe.name,
+              cafeNameEn: cafe.nameEn,
+              rewardTitle: loyaltyRedemption.program?.title || '',
+              rewardTitleEn: loyaltyRedemption.program?.titleEn || '',
+              stampsCount: 0,
+              requiredOrders: Number(loyaltyRedemption.program?.requiredOrders || cafe.requiredOrdersForReward || 6),
+              eventType: 'redeemed',
+            });
+          } else {
+            const newStamps = Number(persistenceResult.customerUpdated?.stampsCount || 0);
+            const reqOrders = Number(cafe.requiredOrdersForReward || 6);
+            if (newStamps === reqOrders) {
               void enqueueLoyaltyNotificationJob({
                 customerId: customer.id,
                 cafeId: targetCafeId,
                 cafeName: cafe.name,
                 cafeNameEn: cafe.nameEn,
-                rewardTitle: loyaltyRedemption.program?.title || '',
-                rewardTitleEn: loyaltyRedemption.program?.titleEn || '',
-                stampsCount: 0,
-                requiredOrders: Number(loyaltyRedemption.program?.requiredOrders || cafe.requiredOrdersForReward || 6),
-                eventType: 'redeemed',
+                stampsCount: newStamps,
+                requiredOrders: reqOrders,
+                eventType: 'unlocked',
               });
-            } else {
-              const newStamps = Number(persistenceResult.customerUpdated?.stampsCount || 0);
-              const reqOrders = Number(cafe.requiredOrdersForReward || 6);
-              if (newStamps === reqOrders) {
-                void enqueueLoyaltyNotificationJob({
-                  customerId: customer.id,
-                  cafeId: targetCafeId,
-                  cafeName: cafe.name,
-                  cafeNameEn: cafe.nameEn,
-                  stampsCount: newStamps,
-                  requiredOrders: reqOrders,
-                  eventType: 'unlocked',
-                });
-              }
             }
           }
-        } else {
-          await setCachedOrderIdempotencyResult(idempotencyScope, idempotencyKey, newOrder);
-          cafe.orders.unshift(newOrder);
-          if (cafe.orders.length > 500) cafe.orders.length = 500;
-          await saveSingleOrderRecord(targetCafeId, newOrder);
         }
 
         // Broadcast order event to Web Portal and Mobile
@@ -5486,9 +4760,8 @@ const server = http.createServer(async (req, res) => {
 
       const statusOutboxSeq = await saveSingleOrderRecord(foundCafeId, foundOrder, { expectedState: previousState });
 
-      if (STORAGE_DRIVER === 'postgres') {
-        try {
-          if (nextState === 'rejected') {
+      try {
+        if (nextState === 'rejected') {
             const orderDate = foundOrder.date || String(foundOrder.createdAt || '').slice(0, 10) || new Date().toISOString().split('T')[0];
             const orderTotal = Number(foundOrder.amount ?? foundOrder.total ?? 0);
             const contracts = await prisma.$queryRawUnsafe(`
@@ -5554,7 +4827,6 @@ const server = http.createServer(async (req, res) => {
             });
           }
         } catch (err) { console.error('Failed to update rejected order daily totals:', err.message); }
-      }
 
       if (previousState === 'new' || nextState === 'new' || nextState === 'done' || nextState === 'rejected') {
         await invalidateCafeReportsCache(foundCafeId);
@@ -5689,13 +4961,11 @@ const server = http.createServer(async (req, res) => {
       const result = await authorizeCustomerOrderRead(
         req,
         customerAuthService,
-        (requestedOrderId, customerId) => STORAGE_DRIVER === 'postgres'
-          ? getCustomerOrderById(
-              (...args) => prisma.$queryRawUnsafe(...args),
-              requestedOrderId,
-              customerId,
-            )
-          : Promise.resolve(getCustomerOrderFromMemory(db.cafes, requestedOrderId, customerId)),
+        (requestedOrderId, customerId) => getCustomerOrderById(
+          (...args) => prisma.$queryRawUnsafe(...args),
+          requestedOrderId,
+          customerId,
+        ),
         orderId,
       );
       if (result.status === 401) {
@@ -5799,7 +5069,6 @@ try {
     STARTUP_TIMEOUT_MS,
     'PostgreSQL startup check',
   );
-  await withTimeout(loadDb, STARTUP_TIMEOUT_MS, 'PostgreSQL application-state load');
   await withTimeout(listenServer, STARTUP_TIMEOUT_MS, 'HTTP listener startup');
 } catch (error) {
   console.error('Unable to initialize CupBack API:', error.message);
