@@ -4,23 +4,18 @@ import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import {
+  getLocalPostgresTestAdminUrl,
+  isSafeLocalAdminUrl,
+} from './helpers/local-postgres-test-admin.js';
+import {
   OUTBOX_RETENTION_BATCH_SIZE,
   OUTBOX_RETENTION_INTERVAL_MS,
   prunePublishedOutboxEvents,
 } from '../jobs/outbox-retention.js';
 
-const adminUrl = process.env.CUPBACK_MARKETING_TEST_DATABASE_URL;
-function isSafeLocalAdminUrl(value) {
-  if (!value) return false;
-  try {
-    const url = new URL(value);
-    const localHost = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
-    const safeDatabase = ['postgres', 'template1', 'cupback_test'].includes(url.pathname.replace(/^\//, ''));
-    return localHost && safeDatabase;
-  } catch {
-    return false;
-  }
-}
+const adminUrl = getLocalPostgresTestAdminUrl(
+  process.env.CUPBACK_MARKETING_TEST_DATABASE_URL,
+);
 
 test('prunePublishedOutboxEvents deletes in bounded batches with pauses and stops when empty', async () => {
   const executed = [];

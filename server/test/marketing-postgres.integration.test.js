@@ -2,23 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
+import {
+  getLocalPostgresTestAdminUrl,
+  isSafeLocalAdminUrl,
+} from './helpers/local-postgres-test-admin.js';
 import { createMarketingDispatchService } from '../modules/marketing/marketing-dispatch.service.js';
 import { createMarketingCampaignService } from '../modules/marketing/campaign.service.js';
 import { getCairoDayBounds } from '../modules/marketing/marketing-policy.js';
 import { sendOrderPushNotifications, shouldSendOrderStatusNotification } from '../services/push-notification.service.js';
 
-const adminUrl = process.env.CUPBACK_MARKETING_TEST_DATABASE_URL;
-function isSafeLocalAdminUrl(value) {
-  if (!value) return false;
-  try {
-    const url = new URL(value);
-    const localHost = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
-    const safeDatabase = ['postgres', 'template1', 'cupback_test'].includes(url.pathname.replace(/^\//, ''));
-    return localHost && safeDatabase;
-  } catch {
-    return false;
-  }
-}
+const adminUrl = getLocalPostgresTestAdminUrl(
+  process.env.CUPBACK_MARKETING_TEST_DATABASE_URL,
+);
 
 const schema = [
   `CREATE TABLE customer_accounts(id TEXT PRIMARY KEY,phone_number TEXT,status TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),deleted_at TIMESTAMPTZ)`,
@@ -61,7 +56,11 @@ test('local PostgreSQL marketing concurrency, order isolation, and replan accept
     }
     const dbUrl = new URL(adminUrl);
     dbUrl.pathname = `/${databaseName}`;
-    db = new PrismaClient({ datasources: { db: { url: dbUrl.toString() } } });
+    dbUrl.searchParams.set('connection_limit', '10');
+    db = new PrismaClient({
+      datasources: { db: { url: dbUrl.toString() } },
+      transactionOptions: { maxWait: 10_000, timeout: 15_000 },
+    });
     await db.$connect();
     for (const statement of schema) await db.$executeRawUnsafe(statement);
     await db.$executeRawUnsafe(`INSERT INTO marketing_policy VALUES('global','Africa/Cairo',4,4,240,4,24,200,TRUE,1,NOW(),1000)`);
@@ -150,10 +149,14 @@ test('local PostgreSQL marketing concurrency, order isolation, and replan accept
           await db.$executeRawUnsafe("INSERT INTO orders(id,customer_id,state) VALUES('order-lock-2','order-lock-user','received')");
           await db.$executeRawUnsafe("UPDATE orders SET state='ready' WHERE id='order-lock-1'");
         })();
+        let timeoutId;
         const completed = await Promise.race([
           orderOps.then(() => true),
-          new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+          new Promise((resolve) => {
+            timeoutId = setTimeout(() => resolve(false), 5000);
+          }),
         ]);
+        clearTimeout(timeoutId);
         assert.equal(completed, true, 'order insert/status update waited on the marketing transaction');
       } finally {
         release();

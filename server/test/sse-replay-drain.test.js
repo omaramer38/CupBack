@@ -24,21 +24,15 @@ import {
   validateEnvironment,
 } from '../config/environment.js';
 import { OWNER_COOKIE_NAME, createOwnerSession } from '../auth/security.js';
+import {
+  getLocalPostgresTestAdminUrl,
+  isSafeLocalAdminUrl,
+} from './helpers/local-postgres-test-admin.js';
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const adminUrl = process.env.CUPBACK_MARKETING_TEST_DATABASE_URL;
-
-function isSafeLocalAdminUrl(value) {
-  if (!value) return false;
-  try {
-    const url = new URL(value);
-    const localHost = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
-    const safeDatabase = ['postgres', 'template1', 'cupback_test'].includes(url.pathname.replace(/^\//, ''));
-    return localHost && safeDatabase;
-  } catch {
-    return false;
-  }
-}
+const adminUrl = getLocalPostgresTestAdminUrl(
+  process.env.CUPBACK_MARKETING_TEST_DATABASE_URL,
+);
 
 function getFreePort() {
   return new Promise((resolve, reject) => {

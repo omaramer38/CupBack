@@ -285,7 +285,7 @@ test('Case 4: cafe rejects order after payment; full refund, commission reversed
   assert.equal(rows.length, 8);
 });
 
-test('Case 5: cafe refunds part of order; partial refund reverses commission proportionally and reduces cafe payable', async () => {
+test('Case 5: multiple partial refunds share the payment transaction and reduce cafe payable proportionally', async () => {
   const gateway = new FakeGateway('fake_pay_c5', { feeBps: 250, fixedFeePiasters: 50 });
   const orderId = `${TEST_ORDER_PREFIX}case5`;
   await seedPendingCafeOrder(orderId, { subtotalPiasters: 10000, totalPiasters: 12000 });
@@ -323,14 +323,28 @@ test('Case 5: cafe refunds part of order; partial refund reverses commission pro
   assert.equal(refundRes.reversedCommissionPiasters, 400);
   assert.equal(refundRes.cafePayableReductionPiasters, 3600);
 
+  const secondRefund = await refundOrderPayment({
+    prisma,
+    gateway,
+    orderId,
+    refundAmountPiasters: 2000,
+    refundedItemsPiasters: 2000,
+    reason: 'second_item_unavailable',
+    idempotencyKey: 'rf_c5_part2',
+  });
+  assert.equal(secondRefund.intent.status, 'partially_refunded');
+  assert.equal(secondRefund.reversedCommissionPiasters, 200);
+  assert.equal(secondRefund.cafePayableReductionPiasters, 1800);
+
   const state = await getOrderPaymentState({ prisma, orderId });
-  assert.equal(state.summary.cafePayableOwedPiasters, 7400); // 11000 - 3600 = (6000 - 600) + 2000
-  assert.equal(state.summary.cupbackCommissionEarnedPiasters, 600);
+  assert.equal(state.summary.cafePayableOwedPiasters, 5600); // 11000 - 3600 - 1800
+  assert.equal(state.summary.cupbackCommissionEarnedPiasters, 400);
   assert.equal(state.summary.ledgerSumPiasters, 0);
 
   const rows = await fetchLedgerRowsFromPostgres(orderId);
   console.log('\n[CASE 5 LEDGER ROWS]', JSON.stringify(rows));
-  assert.equal(rows.length, 8);
+  assert.equal(rows.length, 11);
+  assert.equal(new Set(rows.map((row) => row.gateway_transaction_id)).size, 1);
 });
 
 test('Case 6: gateway says success while local order is pending; reconciler resolves it and no paid order stays pending', async () => {
