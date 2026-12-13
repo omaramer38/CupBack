@@ -256,12 +256,13 @@ export function validateEnvironment(env = process.env, {
   const smsProvider = configuredSmsProvider ||
     (nodeEnv === 'development' || nodeEnv === 'test' ? 'mock' : null);
 
+  const treatAsProduction = nodeEnv !== 'development' && nodeEnv !== 'test';
   const rawPaymentGateway = typeof env?.PAYMENT_GATEWAY === 'string'
     ? env.PAYMENT_GATEWAY.trim()
     : '';
-  if (nodeEnv === 'production') {
+  if (treatAsProduction) {
     if (isFakeGatewayName(rawPaymentGateway)) {
-      errors.push('PAYMENT_GATEWAY cannot be FakeGateway in production (fail closed).');
+      errors.push('PAYMENT_GATEWAY cannot be FakeGateway in production or when NODE_ENV is unset/unrecognised (fail closed).');
     } else if (requirePaymentGateway && !rawPaymentGateway) {
       errors.push('PAYMENT_GATEWAY must be configured in production.');
     } else if (rawPaymentGateway && !PAYMENT_GATEWAY_PATTERN.test(rawPaymentGateway)) {
@@ -273,7 +274,7 @@ export function validateEnvironment(env = process.env, {
   const paymentGateway = rawPaymentGateway ||
     (nodeEnv === 'development' || nodeEnv === 'test' ? 'FakeGateway' : null);
 
-  if (nodeEnv === 'production' && requirePaymentGateway) {
+  if (treatAsProduction && requirePaymentGateway) {
     collect(() => requireSecret(env, 'PAYMENT_GATEWAY_API_KEY', 16));
     collect(() => requireSecret(env, 'PAYMENT_GATEWAY_WEBHOOK_SECRET', 16));
   }

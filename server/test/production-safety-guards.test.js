@@ -19,12 +19,13 @@ const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 
 function spawnServerProcess(envOverrides = {}, timeoutMs = 15_000) {
   return new Promise((resolve) => {
+    const childEnv = { ...process.env, ...envOverrides };
+    for (const [key, val] of Object.entries(envOverrides)) {
+      if (val === undefined) delete childEnv[key];
+    }
     const child = spawn(process.execPath, [path.join(serverDir, 'index.js')], {
       cwd: serverDir,
-      env: {
-        ...process.env,
-        ...envOverrides,
-      },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';
@@ -69,6 +70,34 @@ test('1. app refuses to start when NODE_ENV=production and PAYMENT_GATEWAY=FakeG
   assert.equal(result.timedOut, false);
   assert.notEqual(result.code, 0);
   assert.match(result.output, /PAYMENT_GATEWAY.*FakeGateway.*production/i);
+});
+
+test('1b. app refuses to start when NODE_ENV is unset or unrecognised with FakeGateway', async () => {
+  const baseEnv = {
+    STORAGE_DRIVER: 'postgres',
+    DATABASE_URL: 'postgresql://cupback:unique-db-pass@127.0.0.1:1/cupback?connection_limit=10',
+    REDIS_URL: 'rediss://:unique-redis-pass@127.0.0.1:1',
+    ALLOWED_ORIGINS: 'https://app.cupback.example',
+    SMS_PROVIDER: 'twilio',
+    AUTH_TOKEN_SECRET: 'a'.repeat(40),
+    OTP_HASH_SECRET: 'b'.repeat(40),
+    PAYMENT_GATEWAY: 'FakeGateway',
+    PAYMENT_GATEWAY_API_KEY: 'live_api_key_value_123456',
+    PAYMENT_GATEWAY_WEBHOOK_SECRET: 'live_webhook_secret_123456',
+    PORT: '33142',
+  };
+
+  const unsetResult = await spawnServerProcess({ ...baseEnv, NODE_ENV: undefined });
+  assert.equal(unsetResult.timedOut, false);
+  assert.notEqual(unsetResult.code, 0);
+  assert.match(unsetResult.output, /NODE_ENV must be explicitly set/i);
+  assert.match(unsetResult.output, /PAYMENT_GATEWAY.*FakeGateway/i);
+
+  const garbageResult = await spawnServerProcess({ ...baseEnv, NODE_ENV: 'garbage_env' });
+  assert.equal(garbageResult.timedOut, false);
+  assert.notEqual(garbageResult.code, 0);
+  assert.match(garbageResult.output, /NODE_ENV must be explicitly set/i);
+  assert.match(garbageResult.output, /PAYMENT_GATEWAY.*FakeGateway/i);
 });
 
 test('2. boot env validation lists every missing or malformed env var at once', async () => {
