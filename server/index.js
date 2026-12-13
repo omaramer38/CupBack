@@ -1,3 +1,4 @@
+import { bootEnvironmentConfig } from './config/boot-env.js';
 import http from 'node:http';
 import { isIP } from 'node:net';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ import { CustomerAuthError, CustomerAuthService } from './services/customer-auth
 import { createSmsProvider } from './services/sms/sms-provider.factory.js';
 import { validateEnvironment } from './config/environment.js';
 import { createHealthService } from './services/health.service.js';
+import { installConsoleLogRedaction, sanitizeLogMessage } from './services/log-sanitizer.service.js';
 import {
   createShutdownCoordinator,
   registerProcessCrashHandlers,
@@ -177,11 +179,12 @@ import {
   resolveCafeRoutePermission,
 } from './services/cafe-rbac.service.js';
 
+installConsoleLogRedaction(console);
 registerProcessCrashHandlers({ processName: 'cupback-api' });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const environmentConfig = validateEnvironment(process.env);
+const environmentConfig = bootEnvironmentConfig;
 assertSessionSecretConfigured();
 const PORT = environmentConfig.port;
 const STARTUP_TIMEOUT_MS = 10_000;
@@ -1679,7 +1682,17 @@ function parseJsonBody(req, maxBytes = 1024 * 1024) {
 // ============================================================================
 // ROUTER & HANDLERS
 // ============================================================================
+let isShuttingDown = false;
+
 const server = http.createServer(async (req, res) => {
+  if (isShuttingDown) {
+    res.writeHead(503, {
+      'Content-Type': 'application/json; charset=utf-8',
+      Connection: 'close',
+    });
+    res.end(JSON.stringify({ success: false, error: 'Server is shutting down' }));
+    return;
+  }
   const reqStart = process.hrtime.bigint();
   const origin = req.headers.origin;
   setCorsHeaders(res, origin, allowedOrigins);
@@ -2445,7 +2458,8 @@ const server = http.createServer(async (req, res) => {
     // -------------------------------------------------------------------------
     // 1. Health check & Sync State
     // -------------------------------------------------------------------------
-    if (pathname === '/api/health/live' ||
+    if (pathname === '/health' ||
+        pathname === '/api/health/live' ||
         pathname === '/api/health/ready' ||
         pathname === '/api/health') {
       const healthResponse = await healthService.forPath(pathname);
@@ -5017,12 +5031,14 @@ const shutdownServer = createShutdownCoordinator({
     {
       name: 'HTTP server',
       run: async (signal) => {
+        isShuttingDown = true;
         await drainSseClients(signal || 'SIGTERM');
-        server.closeIdleConnections?.();
         if (!server.listening) return;
-        await new Promise((resolve, reject) => {
+        const closePromise = new Promise((resolve, reject) => {
           server.close((error) => error ? reject(error) : resolve());
         });
+        server.closeIdleConnections?.();
+        await closePromise;
       },
     },
     {
@@ -5056,11 +5072,11 @@ function handleShutdownSignal(signal) {
   }));
   shutdownServer(resolvedSignal)
     .then(({ ok }) => {
-      if (!ok) process.exitCode = 1;
+      process.exit(ok ? 0 : 1);
     })
     .catch((error) => {
-      console.error('API shutdown failed:', error.message);
-      process.exitCode = 1;
+      console.error('API shutdown failed:', sanitizeLogMessage(error?.message || String(error)));
+      process.exit(1);
     });
 }
 

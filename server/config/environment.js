@@ -3,15 +3,30 @@ const LOCAL_REDIS_URL = 'redis://:cupback-local-redis@127.0.0.1:6379';
 const LOCAL_DATABASE_URL =
   'postgresql://postgres:postgrespassword@localhost:5432/cupback_db?schema=public';
 const SMS_PROVIDER_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+const PAYMENT_GATEWAY_PATTERN = /^[a-z0-9][a-z0-9_-]*$/i;
+const FAKE_GATEWAY_NAMES = new Set([
+  'fake',
+  'fakegateway',
+  'fake_gateway',
+  'fake-gateway',
+  'fake_pay',
+  'mock',
+]);
 const DEFAULT_DATABASE_PASSWORDS = new Set(['postgrespassword']);
 const DEFAULT_REDIS_PASSWORDS = new Set(['cupback-local-redis']);
 const DEFAULT_PRISMA_CONNECTION_LIMIT = 10;
 
-function requireSecret(env, name) {
-  const secret = env[name];
+export function isFakeGatewayName(name) {
+  if (typeof name !== 'string') return false;
+  const normalized = name.trim().toLowerCase();
+  return FAKE_GATEWAY_NAMES.has(normalized) || normalized.startsWith('fake');
+}
+
+function requireSecret(env, name, minBytes = 32) {
+  const secret = env?.[name];
   if (typeof secret !== 'string' || secret.trim() !== secret ||
-      Buffer.byteLength(secret) < 32) {
-    throw new Error(`${name} must contain at least 32 bytes.`);
+      Buffer.byteLength(secret) < minBytes) {
+    throw new Error(`${name} must contain at least ${minBytes} bytes.`);
   }
   return secret;
 }
@@ -141,93 +156,152 @@ export function validateEnvironment(env = process.env, {
   requireSmsProvider = true,
   requireAuthSecrets = true,
   requireAllowedOrigins = true,
+  requirePaymentGateway = true,
 } = {}) {
-  if (!env || !SUPPORTED_ENVIRONMENTS.has(env.NODE_ENV)) {
-    throw new Error('NODE_ENV must be explicitly set to development, test, or production.');
+  const errors = [];
+  const collect = (fn) => {
+    try {
+      return fn();
+    } catch (error) {
+      errors.push(error.message);
+      return undefined;
+    }
+  };
+
+  const hasValidNodeEnv = Boolean(env && SUPPORTED_ENVIRONMENTS.has(env.NODE_ENV));
+  if (!hasValidNodeEnv) {
+    errors.push('NODE_ENV must be explicitly set to development, test, or production.');
   }
+  const nodeEnv = hasValidNodeEnv ? env.NODE_ENV : null;
 
   if (requireAuthSecrets) {
-    const authTokenSecret = requireSecret(env, 'AUTH_TOKEN_SECRET');
-    const otpHashSecret = requireSecret(env, 'OTP_HASH_SECRET');
-    if (authTokenSecret === otpHashSecret) {
-      throw new Error('AUTH_TOKEN_SECRET and OTP_HASH_SECRET must be different values.');
+    const authTokenSecret = collect(() => requireSecret(env, 'AUTH_TOKEN_SECRET'));
+    const otpHashSecret = collect(() => requireSecret(env, 'OTP_HASH_SECRET'));
+    if (authTokenSecret && otpHashSecret && authTokenSecret === otpHashSecret) {
+      errors.push('AUTH_TOKEN_SECRET and OTP_HASH_SECRET must be different values.');
     }
   }
 
-  const nodeEnv = env.NODE_ENV;
-  const configuredStorageDriver = typeof env.STORAGE_DRIVER === 'string'
+  const configuredStorageDriver = typeof env?.STORAGE_DRIVER === 'string'
     ? env.STORAGE_DRIVER.trim()
     : '';
   const storageDriver = configuredStorageDriver || 'postgres';
   if (nodeEnv === 'production' && configuredStorageDriver !== 'postgres') {
-    throw new Error('STORAGE_DRIVER must be postgres in production.');
-  }
-  if (storageDriver !== 'postgres') {
-    throw new Error('STORAGE_DRIVER must be postgres; JSON/in-memory storage has been removed.');
+    errors.push('STORAGE_DRIVER must be postgres in production.');
+  } else if (storageDriver !== 'postgres') {
+    errors.push('STORAGE_DRIVER must be postgres; JSON/in-memory storage has been removed.');
   }
 
-  const databaseUrl = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  const databaseUrl = typeof env?.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  let connectionLimit = DEFAULT_PRISMA_CONNECTION_LIMIT;
+  let pgbouncer = false;
   if (!databaseUrl) {
-    throw new Error(nodeEnv === 'production'
+    errors.push(nodeEnv === 'production'
       ? 'DATABASE_URL must be configured in production.'
       : 'DATABASE_URL must be configured for OTP persistence.');
+  } else {
+    const url = collect(() => validateUrl(databaseUrl, 'DATABASE_URL', ['postgres:', 'postgresql:']));
+    const envLimit = collect(() => getPrismaConnectionLimit(env));
+    if (url) {
+      if (nodeEnv === 'production') {
+        if (databaseUrl === LOCAL_DATABASE_URL) {
+          errors.push('DATABASE_URL must not use the development database default in production.');
+        }
+        if (usesDefaultPassword(url, DEFAULT_DATABASE_PASSWORDS)) {
+          errors.push('DATABASE_URL must not use a development database credential in production.');
+        }
+        if (!url.searchParams.has('connection_limit') && envLimit === null) {
+          errors.push('DATABASE_URL must specify connection_limit (or set PRISMA_CONNECTION_LIMIT) in production.');
+        }
+      }
+      const resolvedDatabaseUrl = collect(() => getDatabaseUrl(env));
+      if (resolvedDatabaseUrl) {
+        const parsedDbUrl = new URL(resolvedDatabaseUrl);
+        connectionLimit = Number(parsedDbUrl.searchParams.get('connection_limit'));
+        pgbouncer = parsedDbUrl.searchParams.get('pgbouncer') === 'true';
+      }
+    }
   }
-  const url = validateUrl(databaseUrl, 'DATABASE_URL', ['postgres:', 'postgresql:']);
-  if (nodeEnv === 'production') {
-    if (databaseUrl === LOCAL_DATABASE_URL) {
-      throw new Error('DATABASE_URL must not use the development database default in production.');
-    }
-    if (usesDefaultPassword(url, DEFAULT_DATABASE_PASSWORDS)) {
-      throw new Error('DATABASE_URL must not use a development database credential in production.');
-    }
-    const envLimit = getPrismaConnectionLimit(env);
-    if (!url.searchParams.has('connection_limit') && envLimit === null) {
-      throw new Error('DATABASE_URL must specify connection_limit (or set PRISMA_CONNECTION_LIMIT) in production.');
-    }
-  }
-  const resolvedDatabaseUrl = getDatabaseUrl(env);
-  const parsedDbUrl = new URL(resolvedDatabaseUrl);
-  const connectionLimit = Number(parsedDbUrl.searchParams.get('connection_limit'));
-  const pgbouncer = parsedDbUrl.searchParams.get('pgbouncer') === 'true';
 
-  getRedisUrl(env);
-  const allowedOrigins = typeof env.ALLOWED_ORIGINS === 'string'
+  if (hasValidNodeEnv) {
+    collect(() => getRedisUrl(env));
+  } else {
+    const rawRedis = typeof env?.REDIS_URL === 'string' ? env.REDIS_URL.trim() : '';
+    if (!rawRedis) {
+      errors.push('REDIS_URL must be configured.');
+    } else {
+      collect(() => validateUrl(rawRedis, 'REDIS_URL', ['redis:', 'rediss:']));
+    }
+  }
+
+  const allowedOrigins = typeof env?.ALLOWED_ORIGINS === 'string'
     ? env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean)
     : [];
   if (nodeEnv === 'production' && requireAllowedOrigins && allowedOrigins.length === 0) {
-    throw new Error('ALLOWED_ORIGINS must be configured in production.');
+    errors.push('ALLOWED_ORIGINS must be configured in production.');
   }
 
-  const configuredSmsProvider = typeof env.SMS_PROVIDER === 'string'
+  const configuredSmsProvider = typeof env?.SMS_PROVIDER === 'string'
     ? env.SMS_PROVIDER.trim().toLowerCase()
     : '';
   if (configuredSmsProvider && !SMS_PROVIDER_PATTERN.test(configuredSmsProvider)) {
-    throw new Error('SMS_PROVIDER must be a valid registered provider name.');
+    errors.push('SMS_PROVIDER must be a valid registered provider name.');
   }
   if (nodeEnv === 'production' && configuredSmsProvider === 'mock') {
-    throw new Error('Mock SMS provider is not allowed in production.');
+    errors.push('Mock SMS provider is not allowed in production.');
   }
   if (nodeEnv === 'production' && requireSmsProvider && !configuredSmsProvider) {
-    throw new Error('SMS_PROVIDER must be configured in production.');
+    errors.push('SMS_PROVIDER must be configured in production.');
   }
   const smsProvider = configuredSmsProvider ||
     (nodeEnv === 'development' || nodeEnv === 'test' ? 'mock' : null);
 
-  const port = env.PORT === undefined || env.PORT === ''
+  const rawPaymentGateway = typeof env?.PAYMENT_GATEWAY === 'string'
+    ? env.PAYMENT_GATEWAY.trim()
+    : '';
+  if (nodeEnv === 'production') {
+    if (isFakeGatewayName(rawPaymentGateway)) {
+      errors.push('PAYMENT_GATEWAY cannot be FakeGateway in production (fail closed).');
+    } else if (requirePaymentGateway && !rawPaymentGateway) {
+      errors.push('PAYMENT_GATEWAY must be configured in production.');
+    } else if (rawPaymentGateway && !PAYMENT_GATEWAY_PATTERN.test(rawPaymentGateway)) {
+      errors.push('PAYMENT_GATEWAY must be a valid payment gateway name.');
+    }
+  } else if (rawPaymentGateway && !PAYMENT_GATEWAY_PATTERN.test(rawPaymentGateway)) {
+    errors.push('PAYMENT_GATEWAY must be a valid payment gateway name.');
+  }
+  const paymentGateway = rawPaymentGateway ||
+    (nodeEnv === 'development' || nodeEnv === 'test' ? 'FakeGateway' : null);
+
+  if (nodeEnv === 'production' && requirePaymentGateway) {
+    collect(() => requireSecret(env, 'PAYMENT_GATEWAY_API_KEY', 16));
+    collect(() => requireSecret(env, 'PAYMENT_GATEWAY_WEBHOOK_SECRET', 16));
+  }
+
+  const port = env?.PORT === undefined || env?.PORT === ''
     ? 3000
     : Number(env.PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new Error('PORT must be an integer between 1 and 65535.');
+    errors.push('PORT must be an integer between 1 and 65535.');
   }
 
-  const trustedProxyHops = getTrustedProxyHops(env);
-  const shutdownTimeoutMs = getShutdownTimeoutMs(env);
+  const trustedProxyHops = collect(() => getTrustedProxyHops(env));
+  const shutdownTimeoutMs = collect(() => getShutdownTimeoutMs(env));
+
+  if (errors.length > 0) {
+    throw new Error(
+      errors.length === 1
+        ? errors[0]
+        : `Environment configuration is invalid (${errors.length} errors):\n- ${errors.join('\n- ')}`,
+    );
+  }
 
   return Object.freeze({
     nodeEnv,
     port,
     storageDriver,
     smsProvider,
+    paymentGateway,
     trustedProxyHops,
     shutdownTimeoutMs,
     connectionLimit,

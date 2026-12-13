@@ -1,3 +1,5 @@
+import { createSafeLogger } from './log-sanitizer.service.js';
+
 export function withTimeout(operation, timeoutMs, label = 'Operation') {
   let timer;
   const task = Promise.resolve().then(() => (
@@ -31,13 +33,14 @@ export function registerProcessCrashHandlers({
   logger = console,
   exit = (code) => proc.exit(code),
 } = {}) {
+  const safeLogger = createSafeLogger(logger);
   let exiting = false;
 
   const handleFatal = (eventType, error, extra = {}) => {
     const normalizedError = error instanceof Error
       ? { name: error.name, message: error.message, stack: error.stack }
       : { value: error };
-    logger.error(`[${processName}] Fatal ${eventType}:`, {
+    safeLogger.error(`[${processName}] Fatal ${eventType}:`, {
       timestamp: new Date().toISOString(),
       pid: proc.pid,
       eventType,

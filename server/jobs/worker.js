@@ -30,13 +30,16 @@ import { calculateMarketingPacing } from './marketing-pacing.js';
 import { deleteUnusedBrandingMedia, deleteUnusedMarketingMedia } from '../services/image-upload.service.js';
 import { propagateCustomerNameToCafeRecords } from './customer-profile-name.js';
 import { OUTBOX_RETENTION_INTERVAL_MS, prunePublishedOutboxEvents } from './outbox-retention.js';
+import { installConsoleLogRedaction } from '../services/log-sanitizer.service.js';
 
+installConsoleLogRedaction(console);
 registerProcessCrashHandlers({ processName: 'cupback-worker' });
 
 validateEnvironment(process.env, {
   requireSmsProvider: false,
   requireAuthSecrets: false,
   requireAllowedOrigins: false,
+  requirePaymentGateway: false,
 });
 const DEPENDENCY_STARTUP_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;

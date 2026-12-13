@@ -9,6 +9,11 @@ function validEnvironment(nodeEnv) {
     AUTH_TOKEN_SECRET: 'a'.repeat(40),
     OTP_HASH_SECRET: 'b'.repeat(40),
     SMS_PROVIDER: nodeEnv === 'production' ? 'registered-provider' : 'mock',
+    PAYMENT_GATEWAY: nodeEnv === 'production' ? 'paymob' : 'FakeGateway',
+    ...(nodeEnv === 'production' ? {
+      PAYMENT_GATEWAY_API_KEY: 'paymob_api_key_test_123456',
+      PAYMENT_GATEWAY_WEBHOOK_SECRET: 'paymob_webhook_secret_test_123456',
+    } : {}),
     STORAGE_DRIVER: 'postgres',
     DATABASE_URL: nodeEnv === 'production'
       ? 'postgresql://test:test@postgres.example.test:5432/cupback?connection_limit=10'

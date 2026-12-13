@@ -1,3 +1,5 @@
+import { createSafeLogger } from './log-sanitizer.service.js';
+
 function createBoundedCheck(name, operation, timeoutMs, logger) {
   return async () => {
     let timer;
@@ -30,8 +32,9 @@ export function createHealthService({
   timeoutMs = 1000,
   logger = console,
 }) {
-  const boundedPostgresCheck = createBoundedCheck('PostgreSQL', checkPostgres, timeoutMs, logger);
-  const boundedRedisCheck = createBoundedCheck('Redis', checkRedis, timeoutMs, logger);
+  const safeLogger = createSafeLogger(logger);
+  const boundedPostgresCheck = createBoundedCheck('PostgreSQL', checkPostgres, timeoutMs, safeLogger);
+  const boundedRedisCheck = createBoundedCheck('Redis', checkRedis, timeoutMs, safeLogger);
   const hasHeartbeatCheck = typeof checkWorkerHeartbeat === 'function';
   let readinessInFlight;
 
@@ -51,7 +54,7 @@ export function createHealthService({
           : null,
       };
     } catch (error) {
-      logger.error?.('Worker heartbeat check failed:', error);
+      safeLogger.error?.('Worker heartbeat check failed:', error);
       return { present: false, ageSeconds: null };
     } finally {
       clearTimeout(timer);
@@ -89,7 +92,47 @@ export function createHealthService({
     return readinessInFlight;
   }
 
+  function strictHealth() {
+    if (readinessInFlight) {
+      return readinessInFlight.then((res) => {
+        const pgOk = res.body?.checks?.postgres === 'ok';
+        const redisOk = res.body?.checks?.redis === 'ok';
+        const allOk = pgOk && redisOk;
+        return {
+          statusCode: allOk ? 200 : 503,
+          body: {
+            status: allOk ? 'ok' : 'unhealthy',
+            checks: {
+              postgres: pgOk ? 'ok' : 'unavailable',
+              redis: redisOk ? 'ok' : 'unavailable',
+            },
+            ...(res.body?.workerHeartbeat !== undefined ? { workerHeartbeat: res.body.workerHeartbeat } : {}),
+          },
+        };
+      });
+    }
+    return Promise.all([
+      boundedPostgresCheck(),
+      boundedRedisCheck(),
+      hasHeartbeatCheck ? safeHeartbeatCheck() : Promise.resolve(undefined),
+    ]).then(([postgresAvailable, redisAvailable, workerHeartbeat]) => {
+      const allOk = postgresAvailable && redisAvailable;
+      return {
+        statusCode: allOk ? 200 : 503,
+        body: {
+          status: allOk ? 'ok' : 'unhealthy',
+          checks: {
+            postgres: postgresAvailable ? 'ok' : 'unavailable',
+            redis: redisAvailable ? 'ok' : 'unavailable',
+          },
+          ...(workerHeartbeat !== undefined ? { workerHeartbeat } : {}),
+        },
+      };
+    });
+  }
+
   async function forPath(pathname) {
+    if (pathname === '/health') return strictHealth();
     if (pathname === '/api/health/live') return live();
     if (pathname === '/api/health/ready' || pathname === '/api/health') {
       return readiness();
@@ -97,5 +140,5 @@ export function createHealthService({
     return null;
   }
 
-  return Object.freeze({ live, readiness, forPath });
+  return Object.freeze({ live, readiness, strictHealth, forPath });
 }
