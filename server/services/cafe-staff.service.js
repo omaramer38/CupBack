@@ -1,6 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { hashPassword, isKnownInsecurePassword } from '../auth/security.js';
 import { canonicalizeEgyptianPhone } from './phone-normalization.service.js';
+import {
+  getCachedStaffAuth,
+  setCachedStaffAuth,
+  deleteCachedStaffAuth,
+} from '../storage/catalog-cache.js';
 
 export const STAFF_PERMISSIONS_CATALOG = [
   { key: 'orders', label: 'الطلبات', labelEn: 'Orders', desc: 'قبول/رفض وتحديث مراحل التحضير', descEn: 'Accept/reject & update prep stages', sensitive: false },
@@ -41,31 +46,11 @@ export const ROLE_PRESETS = {
 const ALLOWED_ROLE_KEYS = new Set(['cafe_manager', 'barista', 'cashier', 'custom']);
 const ALLOWED_STATUSES = new Set(['active', 'invited', 'suspended']);
 const INVITE_TTL_HOURS = 72;
-const STAFF_AUTH_CACHE_TTL_MS = 15_000;
-const STAFF_AUTH_CACHE_MAX_ENTRIES = 5_000;
-const staffAuthCacheByPrisma = new WeakMap();
+const STAFF_AUTH_CACHE_TTL_SECONDS = 15;
 
-function getStaffAuthCacheMap(prisma) {
-  if (!prisma || typeof prisma !== 'object') return null;
-  let map = staffAuthCacheByPrisma.get(prisma);
-  if (!map) {
-    map = new Map();
-    staffAuthCacheByPrisma.set(prisma, map);
-  }
-  return map;
-}
-
-export function invalidateStaffAuthCache(prisma, userId, cafeId = null) {
-  const map = getStaffAuthCacheMap(prisma);
-  if (!map || !userId) return;
-  const uid = String(userId);
-  if (cafeId) {
-    map.delete(`${String(cafeId)}:${uid}`);
-    return;
-  }
-  for (const key of map.keys()) {
-    if (key.endsWith(`:${uid}`)) map.delete(key);
-  }
+export async function invalidateStaffAuthCache(_prisma, userId, cafeId = null) {
+  if (!userId || !cafeId) return;
+  await deleteCachedStaffAuth(cafeId, userId);
 }
 
 let staffSchemaInitialized = false;
@@ -160,13 +145,10 @@ export async function writeStaffAuditLog(prisma, {
 }
 
 export async function getStaffAuthContext(prisma, userId, cafeId, { bypassCache = false } = {}) {
-  const cacheMap = !bypassCache ? getStaffAuthCacheMap(prisma) : null;
-  const cacheKey = `${String(cafeId)}:${String(userId)}`;
-  const now = Date.now();
-  if (cacheMap) {
-    const cached = cacheMap.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return cached.value;
+  if (!bypassCache) {
+    const cached = await getCachedStaffAuth(cafeId, userId);
+    if (cached) {
+      return cached;
     }
   }
 
@@ -220,18 +202,7 @@ export async function getStaffAuthContext(prisma, userId, cafeId, { bypassCache 
     displayName: staff.displayName,
     permissions,
   };
-  if (cacheMap) {
-    if (cacheMap.size >= STAFF_AUTH_CACHE_MAX_ENTRIES) {
-      for (const [k, v] of cacheMap.entries()) {
-        if (v.expiresAt <= now) cacheMap.delete(k);
-      }
-      if (cacheMap.size >= STAFF_AUTH_CACHE_MAX_ENTRIES) {
-        const oldestKey = cacheMap.keys().next().value;
-        if (oldestKey !== undefined) cacheMap.delete(oldestKey);
-      }
-    }
-    cacheMap.set(cacheKey, { value: result, expiresAt: now + STAFF_AUTH_CACHE_TTL_MS });
-  }
+  await setCachedStaffAuth(cafeId, userId, result, STAFF_AUTH_CACHE_TTL_SECONDS);
   return result;
 }
 
@@ -526,7 +497,7 @@ export async function createOrInviteCafeStaff(prisma, cafeId, payload = {}, acto
     );
   }
 
-  invalidateStaffAuthCache(prisma, userId, cafeId);
+  await invalidateStaffAuthCache(prisma, userId, cafeId);
 
   await writeStaffAuditLog(prisma, {
     actorUserId: actor.userId,
@@ -665,7 +636,7 @@ export async function updateCafeStaff(prisma, cafeId, staffId, payload = {}, act
     userAgent: actor.userAgent,
   });
 
-  invalidateStaffAuthCache(prisma, current.user_id, cafeId);
+  await invalidateStaffAuthCache(prisma, current.user_id, cafeId);
 
   const listed = await listCafeStaff(prisma, cafeId, { page: 1, pageSize: 100 });
   const updated = listed.items.find((item) => item.id === staffId) || null;
@@ -709,7 +680,7 @@ export async function removeCafeStaff(prisma, cafeId, staffId, actor = {}) {
     userAgent: actor.userAgent,
   });
 
-  invalidateStaffAuthCache(prisma, current.userId, cafeId);
+  await invalidateStaffAuthCache(prisma, current.userId, cafeId);
 
   return { statusCode: 200, removed: true, userId: current.userId };
 }
@@ -756,7 +727,7 @@ export async function acceptStaffInvitation(prisma, { token, password }) {
     inv.inviteId,
   );
 
-  invalidateStaffAuthCache(prisma, inv.userId, inv.cafeId);
+  await invalidateStaffAuthCache(prisma, inv.userId, inv.cafeId);
 
   await writeStaffAuditLog(prisma, {
     actorUserId: inv.userId,

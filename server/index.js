@@ -1637,6 +1637,9 @@ async function drainSseClients(signal = 'SIGTERM') {
 }
 
 const realtimeRedisSubscriber = subscribeCommittedEvents(async (event) => {
+  if (event?.action === 'staff_revoked' && event?.userId) {
+    closeRevokedStaffSseClients(event.userId, event.cafeId || null);
+  }
   if (event.cafeId && event.origin !== API_INSTANCE_ID) {
     invalidateCafesDirectoryCache();
     void invalidateCatalogCache([event.cafeId]);
@@ -3904,6 +3907,12 @@ const server = http.createServer(async (req, res) => {
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
         if (result.staff?.userId && (!result.staff.isActive || result.staff.status !== 'active')) {
           closeRevokedStaffSseClients(result.staff.userId, cafeId);
+          await publishCommittedEvent({
+            action: 'staff_revoked',
+            cafeId,
+            userId: result.staff.userId,
+            origin: API_INSTANCE_ID,
+          }).catch(() => {});
         }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staff: result.staff },
@@ -3925,6 +3934,12 @@ const server = http.createServer(async (req, res) => {
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
         if (result.userId) {
           closeRevokedStaffSseClients(result.userId, cafeId);
+          await publishCommittedEvent({
+            action: 'staff_revoked',
+            cafeId,
+            userId: result.userId,
+            origin: API_INSTANCE_ID,
+          }).catch(() => {});
         }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staffId },
@@ -3947,6 +3962,12 @@ const server = http.createServer(async (req, res) => {
         if (result.error) return sendJson(res, result.statusCode || 400, { success: false, error: result.error });
         if (result.staff?.userId) {
           closeRevokedStaffSseClients(result.staff.userId, cafeId);
+          await publishCommittedEvent({
+            action: 'staff_revoked',
+            cafeId,
+            userId: result.staff.userId,
+            origin: API_INSTANCE_ID,
+          }).catch(() => {});
         }
         await emitRealtimeEvent(
           { cafeId, action: 'staff_updated', staff: result.staff },

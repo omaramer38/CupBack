@@ -17,11 +17,13 @@ import {
   updateCafeStaff,
 } from '../services/cafe-staff.service.js';
 import { requiresCafeOwnerAuthentication } from '../services/cafe-reviews.service.js';
+import { closeCatalogCache } from '../storage/catalog-cache.js';
 
 const originalSecret = process.env.AUTH_TOKEN_SECRET;
 process.env.AUTH_TOKEN_SECRET = 'test-only-staff-rbac-secret-32-bytes-minimum';
 
-after(() => {
+after(async () => {
+  await closeCatalogCache().catch(() => {});
   if (originalSecret === undefined) delete process.env.AUTH_TOKEN_SECRET;
   else process.env.AUTH_TOKEN_SECRET = originalSecret;
 });

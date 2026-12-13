@@ -509,3 +509,201 @@ test('Phase 2a: strict roles, cross-cafe isolation, owner barista lifecycle, and
     await admin.$disconnect().catch(() => {});
   }
 });
+
+test('Phase 2a cross-process: revoke on process B immediately closes SSE and rejects next request on process A', {
+  skip: !isSafeLocalAdminUrl(adminUrl)
+    ? 'Set CUPBACK_MARKETING_TEST_DATABASE_URL to a loopback postgres/template1/cupback_test admin URL.'
+    : false,
+}, async () => {
+  const admin = new PrismaClient({ datasources: { db: { url: adminUrl } } });
+  const databaseName = `cupback_xproc_test_${process.pid}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  let db;
+  let databaseCreated = false;
+  let processA;
+  let processB;
+
+  try {
+    await admin.$connect();
+    await admin.$executeRawUnsafe(`CREATE DATABASE "${databaseName}"`);
+    databaseCreated = true;
+
+    const dbUrl = new URL(adminUrl);
+    dbUrl.pathname = `/${databaseName}`;
+    dbUrl.searchParams.set('connection_limit', '10');
+    const testDbUrl = dbUrl.toString();
+
+    const prismaCli = path.join(serverDir, 'node_modules', 'prisma', 'build', 'index.js');
+    const pushResult = spawnSync(process.execPath, [prismaCli, 'db', 'push', '--skip-generate', '--accept-data-loss'], {
+      cwd: serverDir,
+      env: { ...process.env, DATABASE_URL: testDbUrl },
+      encoding: 'utf8',
+    });
+    assert.equal(pushResult.status, 0, `prisma db push failed: ${pushResult.stdout}\n${pushResult.stderr}`);
+
+    db = new PrismaClient({ datasources: { db: { url: testDbUrl } } });
+    await db.$connect();
+
+    await db.$executeRawUnsafe(
+      `INSERT INTO permissions (name, guard_name, created_at, updated_at)
+       VALUES ('orders', 'api', NOW(), NOW()), ('stock', 'api', NOW(), NOW())
+       ON CONFLICT DO NOTHING`,
+    );
+
+    const runId = randomUUID().slice(0, 8);
+    const cafeId = `xproc_cafe_${runId}`;
+    const areaId = `xproc_area_${runId}`;
+    const ownerPhone = `010${randomPhoneSuffix()}`;
+    const baristaPhone = `012${randomPhoneSuffix()}`;
+    const ownerPassword = 'OwnerStrongPassword!2026';
+    const baristaPassword = 'BaristaStrongPassword!2026';
+
+    await db.$executeRawUnsafe(
+      `INSERT INTO areas(id, name_ar, name_en, updated_at) VALUES ($1, 'منطقة', 'Area', NOW())`,
+      areaId,
+    );
+    await db.$executeRawUnsafe(
+      `INSERT INTO cafes(id, name_ar, name_en, slug, area_id, phone_number, status, updated_at)
+       VALUES ($1, 'كافيه', 'Cafe', $2, $3, $4, 'active', NOW())`,
+      cafeId,
+      `xproc-cafe-${runId}`,
+      areaId,
+      ownerPhone,
+    );
+    await db.$executeRawUnsafe(
+      `INSERT INTO cafe_appearance(cafe_id, config, revision, updated_at) VALUES ($1, '{}'::jsonb, 1, NOW())`,
+      cafeId,
+    );
+    const ownerHash = await hashPassword(ownerPassword);
+    await db.$executeRawUnsafe(
+      `INSERT INTO cafe_owner_accounts (id, phone, display_name, cafe_id, password_hash, role, is_active, created_at, updated_at)
+       VALUES ($1, $2, 'Owner', $3, $4, 'cafe_owner', TRUE, NOW(), NOW())`,
+      randomUUID(),
+      ownerPhone,
+      cafeId,
+      ownerHash,
+    );
+
+    const portA = await getFreePort();
+    const portB = await getFreePort();
+    const urlA = `http://127.0.0.1:${portA}`;
+    const urlB = `http://127.0.0.1:${portB}`;
+
+    [processA, processB] = await Promise.all([
+      startApiServer(portA, testDbUrl),
+      startApiServer(portB, testDbUrl),
+    ]);
+
+    const ownerLoginRes = await fetch(`${urlB}/api/owner/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: ownerPhone, password: ownerPassword }),
+    });
+    assert.equal(ownerLoginRes.status, 200);
+    const ownerToken = ownerLoginRes.headers.get('set-cookie').match(/cupback_owner=([^;]+)/)[1];
+
+    const createRes = await fetch(`${urlB}/api/cafes/${cafeId}/staff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        name: 'CrossProc Barista',
+        phone: baristaPhone,
+        roleKey: 'barista',
+        permissions: ['orders', 'stock'],
+        password: baristaPassword,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const staffId = (await createRes.json()).data.staff.id;
+
+    // 1. Log barista in against Process A
+    const baristaLoginRes = await fetch(`${urlA}/api/barista/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: baristaPhone, password: baristaPassword }),
+    });
+    assert.equal(baristaLoginRes.status, 200);
+    const baristaToken = (await baristaLoginRes.json()).data.token;
+
+    // Warm the shared Redis cache via Process A
+    const warm1 = await fetch(`${urlA}/api/cafes/${cafeId}/orders`, {
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.equal(warm1.status, 200);
+    const warm2 = await fetch(`${urlA}/api/cafes/${cafeId}/orders`, {
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.equal(warm2.status, 200);
+
+    // 2. Open SSE stream on Process A
+    let sseClosed = false;
+    let sseChunksAfterRevoke = '';
+    let revokedAt = false;
+    const sseClosedPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Process A SSE stream did not close on Process B revoke')), 5_000);
+      const req = http.get(
+        `${urlA}/api/events`,
+        { headers: { Authorization: `Bearer ${baristaToken}` } },
+        (res) => {
+          if (res.statusCode !== 200) {
+            clearTimeout(timer);
+            reject(new Error(`Expected SSE 200 on Process A, got ${res.statusCode}`));
+            return;
+          }
+          res.on('data', (chunk) => {
+            if (revokedAt) sseChunksAfterRevoke += chunk.toString();
+          });
+          const done = () => {
+            clearTimeout(timer);
+            sseClosed = true;
+            resolve();
+          };
+          res.once('end', done);
+          res.once('close', done);
+        },
+      );
+      req.on('error', (err) => {
+        if (!sseClosed) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    });
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    // 3. Revoke through Process B
+    revokedAt = true;
+    const revokeRes = await fetch(`${urlB}/api/cafes/${cafeId}/staff/${staffId}/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(revokeRes.status, 200);
+
+    // 4. Process A closes open SSE stream immediately and rejects the very next request
+    await sseClosedPromise;
+    assert.equal(sseClosed, true);
+    assert.equal(sseChunksAfterRevoke, '');
+
+    const nextOrdersOnA = await fetch(`${urlA}/api/cafes/${cafeId}/orders`, {
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.equal(nextOrdersOnA.status, 401);
+
+    const nextSessionOnA = await fetch(`${urlA}/api/barista/session`, {
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.equal(nextSessionOnA.status, 401);
+  } finally {
+    if (processA && processA.exitCode === null) processA.kill();
+    if (processB && processB.exitCode === null) processB.kill();
+    await db?.$disconnect().catch(() => {});
+    if (databaseCreated) {
+      await admin.$executeRawUnsafe(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
+        databaseName,
+      ).catch(() => {});
+      await admin.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${databaseName}"`).catch(() => {});
+    }
+    await admin.$disconnect().catch(() => {});
+  }
+});

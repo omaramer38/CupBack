@@ -7,6 +7,11 @@ import {
 import { upsertCafeOffer } from '../services/cafe-offers.service.js';
 import { loadCafeOrdersFromPostgres } from '../services/cafe-rbac.service.js';
 import { updateCafeStaff } from '../services/cafe-staff.service.js';
+import { closeCatalogCache } from '../storage/catalog-cache.js';
+
+test.after(async () => {
+  await closeCatalogCache().catch(() => {});
+});
 
 test('upsertCafeLoyaltyProgram normalizes UI rewardType aliases and wraps isPrimary in a transaction', async () => {
   let txUsed = false;

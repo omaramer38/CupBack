@@ -348,6 +348,46 @@ export async function pingCatalogRedis() {
   return client.ping();
 }
 
+const STAFF_AUTH_CACHE_PREFIX = 'cupback:v1:staff_auth:';
+
+export async function getCachedStaffAuth(cafeId, userId) {
+  if (!cafeId || !userId) return null;
+  try {
+    const client = await ensureConnection();
+    const raw = await client.get(`${STAFF_AUTH_CACHE_PREFIX}${String(cafeId)}:${String(userId)}`);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function setCachedStaffAuth(cafeId, userId, value, ttlSeconds = 15) {
+  if (!cafeId || !userId || !value) return;
+  try {
+    const client = await ensureConnection();
+    const safeTtl = Math.max(1, Math.min(60, Number(ttlSeconds) || 15));
+    await client.set(
+      `${STAFF_AUTH_CACHE_PREFIX}${String(cafeId)}:${String(userId)}`,
+      JSON.stringify(value),
+      'EX',
+      safeTtl,
+    );
+  } catch {
+    // Redis unavailable; next request queries PostgreSQL directly.
+  }
+}
+
+export async function deleteCachedStaffAuth(cafeId, userId) {
+  if (!cafeId || !userId) return;
+  try {
+    const client = await ensureConnection();
+    await client.del(`${STAFF_AUTH_CACHE_PREFIX}${String(cafeId)}:${String(userId)}`);
+  } catch {
+    // Best-effort; if Redis was down, no cached entry exists or it expires within 15s.
+  }
+}
+
 export async function closeCatalogCache() {
   if (redisClient && redisClient.status !== 'end') await redisClient.quit();
 }
