@@ -320,7 +320,7 @@ export async function createCafeCustomer(prisma, cafeId, body) {
     : name;
   const rawPhone = typeof body?.phone === 'string' ? body.phone.trim().slice(0, 32) : '';
   const canonicalPhone = canonicalizeEgyptianPhone(rawPhone);
-  const storedPhone = canonicalPhone ? `0${canonicalPhone.slice(2)}` : rawPhone;
+  const storedPhone = canonicalPhone || rawPhone;
   const email = typeof body?.email === 'string' ? body.email.trim().slice(0, 150) : '';
   const favoriteItem = typeof body?.favoriteItem === 'string' ? body.favoriteItem.trim().slice(0, 120) : '';
   const favoriteItemEn = typeof body?.favoriteItemEn === 'string' ? body.favoriteItemEn.trim().slice(0, 120) : favoriteItem;
@@ -552,7 +552,7 @@ export async function upsertCafeCustomerFromOrder(prisma, {
     : 'عميل CupBack';
   const rawPhone = typeof customerPhone === 'string' ? customerPhone.trim().slice(0, 32) : '';
   const canonicalPhone = canonicalizeEgyptianPhone(rawPhone);
-  const storedPhone = canonicalPhone ? `0${canonicalPhone.slice(2)}` : rawPhone;
+  const storedPhone = canonicalPhone || rawPhone;
   const amount = Number.isFinite(Number(totalAmount)) && Number(totalAmount) >= 0 ? Number(totalAmount) : 0;
   const pointsEarned = Math.round(amount * 0.1);
   const fav = typeof favoriteItem === 'string' ? favoriteItem.trim().slice(0, 120) : '';
@@ -631,7 +631,7 @@ export async function recordCafeStampInDb(prisma, cafeId, { phone, cups = 1, cus
   }
   const safeCups = Math.max(1, Math.min(50, parseInt(cups, 10) || 1));
   const canonicalPhone = canonicalizeEgyptianPhone(rawPhone);
-  const storedPhone = canonicalPhone ? `0${canonicalPhone.slice(2)}` : rawPhone;
+  const storedPhone = canonicalPhone || rawPhone;
   const variants = canonicalPhone ? customerPhoneLookupVariants(storedPhone) : [storedPhone];
 
   const existing = await prisma.$queryRawUnsafe(

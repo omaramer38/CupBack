@@ -331,7 +331,10 @@ function resolveClientIp(req) {
   return forwardedIp && isIP(forwardedIp) ? forwardedIp : remoteAddress;
 }
 
+const DISABLE_IP_RATE_LIMIT = process.env.NODE_ENV !== 'production' && process.env.CUPBACK_DISABLE_RATE_LIMIT === 'true';
+
 async function allowRate(req, key, max, windowMs) {
+  if (DISABLE_IP_RATE_LIMIT) return true;
   const now = Date.now();
   const ip = resolveClientIp(req);
   const bucketKey = key.endsWith(`:${ip}`) ? key : `${key}:${ip}`;
@@ -4978,8 +4981,21 @@ const server = http.createServer(async (req, res) => {
     // Fallback 404
     sendJson(res, 404, { success: false, error: 'Endpoint not found' });
   } catch (err) {
-    console.error('Server error handling request:', err);
-    sendJson(res, err.statusCode || 500, { success: false, error: err.statusCode ? err.message : 'Internal server error.' });
+    const statusCode = Number(err?.statusCode) || 500;
+    if (statusCode >= 400 && statusCode < 500) {
+      console.warn(JSON.stringify({
+        level: 'warn',
+        event: 'http.client_error',
+        statusCode,
+        code: err?.code || null,
+        method: req.method,
+        path: String(req.url || '').split('?')[0],
+        message: err?.message || 'Client error',
+      }));
+    } else {
+      console.error('Server error handling request:', err);
+    }
+    sendJson(res, statusCode, { success: false, error: err?.statusCode ? err.message : 'Internal server error.' });
   }
 });
 
