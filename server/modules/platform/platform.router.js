@@ -16,6 +16,7 @@ import {
   listPlatformCustomersForModeration,
   unblockCustomer,
 } from './customer-blocks.service.js';
+import { getPlatformOrderAnalytics } from '../../services/order-analytics.service.js';
 import {
   ensureCafeReviewsSchema,
   getCafeReviewPage,
@@ -642,6 +643,32 @@ export async function handlePlatformRoute(req, res, pathname, method, body, sess
         offset: url.searchParams.get('offset') || 0,
       });
       return sendJson(res, 200, { success: true, data });
+    }
+
+    if (pathname === '/api/platform/analytics' && method === 'GET') {
+      const url = new URL(req.url, 'http://localhost');
+      const data = await getPlatformOrderAnalytics(prisma, {
+        from: url.searchParams.get('from') || undefined,
+        to: url.searchParams.get('to') || undefined,
+        paymentType: url.searchParams.get('paymentType') || 'all',
+        fulfilmentType: url.searchParams.get('fulfilmentType') || 'all',
+        cafeId: url.searchParams.get('cafeId') || undefined,
+      });
+      return sendJson(res, 200, { success: true, data });
+    }
+
+    const analyticsCafeMatch = pathname.match(/^\/api\/platform\/analytics\/cafes\/([^/]+)$/);
+    if (analyticsCafeMatch && method === 'GET') {
+      const url = new URL(req.url, 'http://localhost');
+      const targetCafeId = decodeURIComponent(analyticsCafeMatch[1]);
+      const data = await getPlatformOrderAnalytics(prisma, {
+        from: url.searchParams.get('from') || undefined,
+        to: url.searchParams.get('to') || undefined,
+        paymentType: url.searchParams.get('paymentType') || 'all',
+        fulfilmentType: url.searchParams.get('fulfilmentType') || 'all',
+        cafeId: targetCafeId,
+      });
+      return sendJson(res, 200, { success: true, data: { cafeId: targetCafeId, ...data } });
     }
 
     if (pathname === '/api/platform/customers/block' && method === 'POST') {

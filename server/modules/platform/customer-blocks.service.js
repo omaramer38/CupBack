@@ -118,6 +118,7 @@ export async function blockCustomer(
          updated_at = NOW()
        RETURNING id, phone_key AS "phoneKey", phone_number AS "phoneNumber",
                  customer_account_id AS "customerAccountId", customer_name AS "customerName",
+                 blocked_by_admin_id AS "blockedByAdminId",
                  reason, is_active AS "isActive", created_at AS "createdAt"`,
       blockId,
       phoneKey,

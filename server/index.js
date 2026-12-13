@@ -27,6 +27,7 @@ import { createSmsProvider } from './services/sms/sms-provider.factory.js';
 import { validateEnvironment } from './config/environment.js';
 import { canonicalizeEgyptianPhone } from './services/phone-normalization.service.js';
 import { recordCashOrderCompletionLedger } from './modules/payments/cash-order-ledger.service.js';
+import { getCafeOrderAnalytics } from './services/order-analytics.service.js';
 import { createHealthService } from './services/health.service.js';
 import { installConsoleLogRedaction, sanitizeLogMessage } from './services/log-sanitizer.service.js';
 import {
@@ -4123,6 +4124,24 @@ const server = http.createServer(async (req, res) => {
       // =========================================================================
       // PLATFORM-SCOPED CAFE FINANCE ENDPOINTS (/api/cafes/:cafeId/finance*)
       // =========================================================================
+      if ((subPath === 'analytics' || subPath === 'stats') && method === 'GET') {
+        const permCtx = await requireCafePermission(req, res, cafeId, null, { ownerOnly: true });
+        if (!permCtx) return;
+        res.setHeader('Cache-Control', 'private, no-store');
+        const url = new URL(req.url, 'http://localhost');
+        try {
+          const data = await getCafeOrderAnalytics(prisma, cafeId, {
+            from: url.searchParams.get('from') || undefined,
+            to: url.searchParams.get('to') || undefined,
+            paymentType: url.searchParams.get('paymentType') || 'all',
+            fulfilmentType: url.searchParams.get('fulfilmentType') || 'all',
+          });
+          return sendJson(res, 200, { success: true, data });
+        } catch (err) {
+          return sendJson(res, err?.statusCode || 400, { success: false, error: err?.message || 'Invalid analytics query.' });
+        }
+      }
+
       if (subPath === 'finance/summary' && method === 'GET') {
         const permCtx = await requireCafePermission(req, res, cafeId, 'payroll');
         if (!permCtx) return;
