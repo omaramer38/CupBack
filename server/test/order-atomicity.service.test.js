@@ -7,10 +7,15 @@ import {
 } from '../services/order-atomicity.service.js';
 import {
   acquireDistributedOrderLock,
+  closeCatalogCache,
   getCachedOrderIdempotencyResult,
   releaseDistributedOrderLock,
   setCachedOrderIdempotencyResult,
 } from '../storage/catalog-cache.js';
+
+test.after(async () => {
+  await closeCatalogCache();
+});
 
 test('assertSingleActiveOrderAtomically acquires advisory lock and rejects concurrent active order with 409', async () => {
   const calls = [];

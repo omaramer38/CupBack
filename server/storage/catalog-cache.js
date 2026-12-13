@@ -7,6 +7,7 @@ const MEMORY_FALLBACK_TTL_MS = 30_000;
 
 let redisClient;
 let redisRetryAt = 0;
+let connectPromise = null;
 const memoryFallback = new Map();
 const inFlightRequests = new Map();
 
@@ -32,15 +33,42 @@ function getClient() {
 async function ensureConnection() {
   if (Date.now() < redisRetryAt) throw new Error('Redis retry is temporarily paused.');
   const client = getClient();
+  if (client.status === 'ready') return client;
   try {
-    if (client.status === 'wait') {
-      let timer;
-      try {
-      await Promise.race([
-        client.connect(),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis connection timed out.')), 250); timer.unref?.(); }),
-      ]);
-      } finally { clearTimeout(timer); }
+    if (client.status === 'wait' || client.status === 'connecting') {
+      if (!connectPromise) {
+        let timer;
+        connectPromise = (async () => {
+          try {
+            if (client.status === 'wait') {
+              await Promise.race([
+                client.connect(),
+                new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis connection timed out.')), 250); timer.unref?.(); }),
+              ]);
+            } else if (client.status === 'connecting') {
+              await new Promise((resolve, reject) => {
+                const onReady = () => { cleanup(); resolve(); };
+                const onError = (err) => { cleanup(); reject(err || new Error('Redis connection failed.')); };
+                const cleanup = () => {
+                  clearTimeout(timer);
+                  client.off('ready', onReady);
+                  client.off('error', onError);
+                  client.off('end', onError);
+                };
+                timer = setTimeout(() => { cleanup(); reject(new Error('Redis connection timed out.')); }, 250);
+                timer.unref?.();
+                client.once('ready', onReady);
+                client.once('error', onError);
+                client.once('end', onError);
+              });
+            }
+          } finally {
+            clearTimeout(timer);
+            connectPromise = null;
+          }
+        })();
+      }
+      await connectPromise;
     }
     if (client.status !== 'ready') throw new Error('Redis is unavailable.');
     return client;

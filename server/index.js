@@ -3980,10 +3980,13 @@ const server = http.createServer(async (req, res) => {
           const primaryProg = await getPrimaryLoyaltyProgramForCafe(prisma, cafeId).catch(() => null);
           const reqOrders = Number(primaryProg?.requiredOrders || cafe.requiredOrdersForReward || 6);
           if (Number(cust.stampsCount || 0) >= reqOrders) {
-            const accRows = await prisma.$queryRawUnsafe(
-              `SELECT id FROM customer_accounts WHERE right(regexp_replace(COALESCE(phone_number, ''), '[^0-9]', '', 'g'), 9) = $1 LIMIT 1`,
-              String(cust.phone || '').replace(/[^0-9]/g, '').slice(-9),
-            ).catch(() => []);
+            const canonicalCustPhone = normalizePhone(String(cust.phone || ''));
+            const accRows = canonicalCustPhone
+              ? await prisma.$queryRawUnsafe(
+                  `SELECT id FROM customer_accounts WHERE phone_number = $1 AND deleted_at IS NULL LIMIT 1`,
+                  canonicalCustPhone,
+                ).catch(() => [])
+              : [];
             if (accRows[0]?.id) {
               void enqueueLoyaltyNotificationJob({
                 customerId: accRows[0].id,

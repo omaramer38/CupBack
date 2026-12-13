@@ -7,6 +7,11 @@ import {
   persistCafeMenuChangesPostgres,
   persistCafeStatusPostgres,
 } from '../services/cafe-catalog.service.js';
+import { closeCatalogCache } from '../storage/catalog-cache.js';
+
+test.after(async () => {
+  await closeCatalogCache();
+});
 
 function createFakeCatalogPrisma() {
   const executedSql = [];
