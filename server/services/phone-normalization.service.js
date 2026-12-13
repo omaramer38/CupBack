@@ -16,6 +16,12 @@ export function canonicalizeEgyptianPhone(value) {
   return null;
 }
 
+export function normalizePhone(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return canonicalizeEgyptianPhone(trimmed) || trimmed;
+}
+
 export function customerPhoneLookupVariants(value) {
   const canonical = canonicalizeEgyptianPhone(value);
   if (!canonical) return [];

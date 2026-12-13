@@ -347,6 +347,8 @@ test('consumeCustomerPersonalDiscount atomically increments usedCount and reject
 });
 
 import { flattenRuntimeState } from '../storage/runtime-store.js';
+import { normalizePhone } from '../services/phone-normalization.service.js';
+import { normalizeCustomerPhone } from '../services/customer-auth.service.js';
 
 test('flattenRuntimeState uses stable order position so unshifting new orders never mutates existing orders', () => {
   const oldOrder = { id: 'ord_old', createdAt: '2026-11-29T10:00:00.000Z', total: 80 };
@@ -365,4 +367,37 @@ test('flattenRuntimeState uses stable order position so unshifting new orders ne
     before.get('orders\u0000cafe_1:ord_old'),
     after.get('orders\u0000cafe_1:ord_old'),
   );
+});
+
+test('normalizePhone enforces identical canonical 20... format across customer_accounts, orders, and customers writes', async () => {
+  for (const input of ['01012345678', '+201012345678', '00201012345678', '201012345678']) {
+    assert.equal(normalizePhone(input), '201012345678');
+    assert.equal(normalizeCustomerPhone(input), '201012345678');
+  }
+
+  resetCafeCustomersSchemaCache();
+  let insertedCustomerPhone = null;
+  const mockPrisma = {
+    async $executeRawUnsafe() { return 0; },
+    async $queryRawUnsafe(sql, ...params) {
+      if (sql.includes('SELECT id FROM customers')) return [];
+      if (sql.includes('INSERT INTO customers')) {
+        insertedCustomerPhone = params[3];
+        return [{
+          id: params[0], cafeId: params[1], name: params[2], nameEn: params[2],
+          phone: params[3], email: '', orders: 1, stampsCount: 1, totalSpent: 50,
+          loyaltyPoints: 5, fav: '', favEn: '', discount: 'لا يوجد', discountEn: 'None', lastVisit: '2026-12-13',
+        }];
+      }
+      return [];
+    },
+  };
+  const created = await upsertCafeCustomerFromOrder(mockPrisma, {
+    cafeId: 'cafe_1',
+    customerName: 'عميل موحد',
+    customerPhone: '01012345678',
+    totalAmount: 50,
+  });
+  assert.equal(insertedCustomerPhone, '201012345678');
+  assert.equal(created.phone, '201012345678');
 });

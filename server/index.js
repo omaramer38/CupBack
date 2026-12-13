@@ -116,7 +116,7 @@ import {
   assertOfferUsageLimitsAtomically,
   assertSingleActiveOrderAtomically,
 } from './services/order-atomicity.service.js';
-import { customerPhoneLookupVariants } from './services/phone-normalization.service.js';
+import { customerPhoneLookupVariants, normalizePhone } from './services/phone-normalization.service.js';
 import {
   deleteCafeOffer,
   getCustomerCafeOfferEligibilityStats,
@@ -4423,7 +4423,7 @@ const server = http.createServer(async (req, res) => {
         const rawCustomerNotes = body.customerNotes ?? body.notes ?? '';
         if (typeof rawCustomerName !== 'string' || typeof rawCustomerPhone !== 'string' || typeof rawCustomerNotes !== 'string') return sendJson(res, 400, { success: false, error: 'بيانات العميل أو ملاحظات الطلب غير صالحة.' });
         const customerName = rawCustomerName.trim();
-        const customerPhone = rawCustomerPhone.trim();
+        const customerPhone = normalizePhone(rawCustomerPhone);
         const customerNotes = rawCustomerNotes.trim();
         const phoneIsValid = isPosOrder ? (customerPhone.length === 0 || (customerPhone.length >= 7 && customerPhone.length <= 20)) : (customerPhone.length >= 7 && customerPhone.length <= 20);
         if (!customerName || customerName.length > 120 || !phoneIsValid || customerNotes.length > 1000) {
