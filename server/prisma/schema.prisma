@@ -1522,6 +1522,7 @@ model PaymentWebhookEvent {
 model LedgerEntry {
   id                   String   @id @default(uuid())
   orderId              String   @map("order_id") @db.VarChar(120)
+  cafeId               String   @map("cafe_id")
   paymentIntentId      String?  @map("payment_intent_id")
   refundId             String?  @map("refund_id") @db.VarChar(120)
   entryType            String   @map("entry_type") @db.VarChar(60)
@@ -1537,6 +1538,7 @@ model LedgerEntry {
   paymentIntent PaymentIntent? @relation(fields: [paymentIntentId], references: [id], onDelete: Restrict)
 
   @@index([orderId, createdAt], name: "idx_ledger_entries_order")
+  @@index([cafeId, account, createdAt], name: "idx_ledger_entries_cafe_account_created")
   @@index([gatewayName, gatewayTransactionId], name: "idx_ledger_entries_gateway_tx")
   @@index([gatewayName, gatewayEventId], name: "idx_ledger_entries_gateway_event")
   @@map("ledger_entries")

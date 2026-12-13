@@ -58,6 +58,7 @@ async function fetchLedgerRowsFromPostgres(orderId) {
       "entry_type",
       "account",
       "amount_piasters"::int AS amount_piasters,
+      "cafe_id",
       "gateway_transaction_id",
       "gateway_event_id"
     FROM "ledger_entries"
@@ -125,6 +126,7 @@ test('Case 1: connection drops before app sees success; webhook confirms order a
 test('Case 2: duplicate, late, and out-of-order webhooks are idempotent and never move order backwards', async () => {
   const gateway = new FakeGateway('fake_pay_c2', { feeBps: 250, fixedFeePiasters: 50 });
   const orderId = `${TEST_ORDER_PREFIX}case2`;
+  await seedPendingCafeOrder(orderId);
 
   const { intent } = await createPaymentIntent({
     prisma,
@@ -182,6 +184,7 @@ test('Case 2: duplicate, late, and out-of-order webhooks are idempotent and neve
 test('Case 3: customer presses Pay twice concurrently; one intent, one order, one payment', async () => {
   const gateway = new FakeGateway('fake_pay_c3', { feeBps: 200, fixedFeePiasters: 0 });
   const orderId = `${TEST_ORDER_PREFIX}case3`;
+  await seedPendingCafeOrder(orderId);
 
   const [res1, res2] = await Promise.all([
     createPaymentIntent({
@@ -285,6 +288,7 @@ test('Case 4: cafe rejects order after payment; full refund, commission reversed
 test('Case 5: cafe refunds part of order; partial refund reverses commission proportionally and reduces cafe payable', async () => {
   const gateway = new FakeGateway('fake_pay_c5', { feeBps: 250, fixedFeePiasters: 50 });
   const orderId = `${TEST_ORDER_PREFIX}case5`;
+  await seedPendingCafeOrder(orderId, { subtotalPiasters: 10000, totalPiasters: 12000 });
 
   // Items: 10000, Delivery: 2000, Gross: 12000, Commission: 1000 (10%)
   const { intent } = await createPaymentIntent({
@@ -362,6 +366,153 @@ test('Case 6: gateway says success while local order is pending; reconciler reso
   assert.equal(rows.length, 5);
 });
 
+test('Requirement A: reconciler posting followed by a new webhook event does not post the transaction twice', async () => {
+  const gateway = new FakeGateway('fake_pay_reconcile_then_webhook');
+  const orderId = `${TEST_ORDER_PREFIX}reconcile_then_webhook`;
+  await seedPendingCafeOrder(orderId);
+  const { intent } = await createPaymentIntent({
+    prisma,
+    gateway,
+    orderId,
+    idempotencyKey: 'idem_reconcile_then_webhook',
+    itemsSubtotalPiasters: 10000,
+    deliveryFeePiasters: 2000,
+    commissionPiasters: 1000,
+  });
+  gateway.markPaidAtGateway(intent.gatewayIntentId);
+
+  const reconciled = await reconcilePendingPayments({ prisma, gateway });
+  assert.equal(reconciled.resolvedCount, 1);
+  await prisma.paymentIntent.update({
+    where: { id: intent.id },
+    data: { status: 'pending' },
+  });
+
+  const webhook = await processPaymentWebhook({
+    prisma,
+    gateway,
+    rawPayload: gateway.buildWebhookEvent(intent.gatewayIntentId, {
+      gatewayEventId: 'evt_after_reconcile',
+      status: 'paid',
+    }),
+  });
+
+  assert.equal(webhook.applied, false);
+  assert.equal(webhook.transactionAlreadyPosted, true);
+  assert.equal((await fetchLedgerRowsFromPostgres(orderId)).length, 5);
+});
+
+test('Requirement A: webhook posting followed by reconciliation does not post the transaction twice', async () => {
+  const gateway = new FakeGateway('fake_pay_webhook_then_reconcile');
+  const orderId = `${TEST_ORDER_PREFIX}webhook_then_reconcile`;
+  await seedPendingCafeOrder(orderId);
+  const { intent } = await createPaymentIntent({
+    prisma,
+    gateway,
+    orderId,
+    idempotencyKey: 'idem_webhook_then_reconcile',
+    itemsSubtotalPiasters: 10000,
+    deliveryFeePiasters: 2000,
+    commissionPiasters: 1000,
+  });
+  gateway.markPaidAtGateway(intent.gatewayIntentId);
+
+  const webhook = await processPaymentWebhook({
+    prisma,
+    gateway,
+    rawPayload: gateway.buildWebhookEvent(intent.gatewayIntentId, {
+      gatewayEventId: 'evt_before_reconcile',
+      status: 'paid',
+    }),
+  });
+  assert.equal(webhook.applied, true);
+  await prisma.paymentIntent.update({
+    where: { id: intent.id },
+    data: { status: 'pending' },
+  });
+
+  const reconciled = await reconcilePendingPayments({ prisma, gateway });
+  assert.equal(reconciled.resolvedCount, 0);
+  const rows = await fetchLedgerRowsFromPostgres(orderId);
+  assert.equal(rows.length, 5);
+  assert.equal(new Set(rows.map((row) => row.gateway_transaction_id)).size, 1);
+});
+
+test('Requirement B: cafe payable is derived from cafe ledger entries after a partial refund and rejected order', async () => {
+  const gateway = new FakeGateway('fake_pay_cafe_balance');
+  const paidOrderId = `${TEST_ORDER_PREFIX}cafe_balance_paid`;
+  const rejectedOrderId = `${TEST_ORDER_PREFIX}cafe_balance_rejected`;
+  await seedPendingCafeOrder(paidOrderId, {
+    subtotalPiasters: 10000,
+    totalPiasters: 12000,
+  });
+  const paidOrder = await prisma.order.findUnique({ where: { id: paidOrderId } });
+  assert.ok(paidOrder?.cafeId);
+  await prisma.order.create({
+    data: {
+      id: rejectedOrderId,
+      cafeId: paidOrder.cafeId,
+      customerName: 'Test Customer',
+      customerPhone: '201000000002',
+      subtotal: 100,
+      total: 120,
+      orderType: 'delivery',
+      paymentMethod: 'card',
+      status: 'rejected',
+    },
+  });
+  const balanceBefore = await prisma.$queryRaw`
+    SELECT COALESCE(-SUM("amount_piasters") FILTER (WHERE "account" = 'cafe_payable'), 0)::bigint AS owed_piasters
+    FROM "ledger_entries"
+    WHERE "cafe_id" = ${paidOrder.cafeId}
+  `;
+
+  const { intent } = await createPaymentIntent({
+    prisma,
+    gateway,
+    orderId: paidOrderId,
+    idempotencyKey: 'idem_cafe_balance',
+    itemsSubtotalPiasters: 10000,
+    deliveryFeePiasters: 2000,
+    commissionPiasters: 1000,
+  });
+  await processPaymentWebhook({
+    prisma,
+    gateway,
+    rawPayload: gateway.buildWebhookEvent(intent.gatewayIntentId, {
+      gatewayEventId: 'evt_cafe_balance_paid',
+      status: 'paid',
+    }),
+  });
+  await refundOrderPayment({
+    prisma,
+    gateway,
+    orderId: paidOrderId,
+    refundAmountPiasters: 4000,
+    refundedItemsPiasters: 4000,
+    reason: 'partial_refund',
+    idempotencyKey: 'rf_cafe_balance_partial',
+  });
+
+  const balance = await prisma.$queryRaw`
+    SELECT COALESCE(-SUM("amount_piasters") FILTER (WHERE "account" = 'cafe_payable'), 0)::bigint AS owed_piasters
+    FROM "ledger_entries"
+    WHERE "cafe_id" = ${paidOrder.cafeId}
+  `;
+  assert.equal(
+    Number(balance[0].owed_piasters) - Number(balanceBefore[0].owed_piasters),
+    7400,
+  );
+
+  const cafeLedger = await prisma.ledgerEntry.findMany({
+    where: { cafeId: paidOrder.cafeId, orderId: paidOrderId },
+    select: { orderId: true, cafeId: true },
+  });
+  assert.equal(cafeLedger.length, 8);
+  assert.ok(cafeLedger.every((entry) => entry.cafeId === paidOrder.cafeId));
+  assert.ok(cafeLedger.every((entry) => entry.orderId !== rejectedOrderId));
+});
+
 test('Case 7: settlement import detects balance disagreements and names each differing transaction', async () => {
   const gateway = new FakeGateway('fake_pay_c7', { feeBps: 250, fixedFeePiasters: 50 });
   const orderA = `${TEST_ORDER_PREFIX}case7_ok`;
@@ -373,6 +524,7 @@ test('Case 7: settlement import detects balance disagreements and names each dif
     [orderB, 'kB'],
     [orderC, 'kC'],
   ]) {
+    await seedPendingCafeOrder(oid, { subtotalPiasters: 10000, totalPiasters: 12000 });
     const { intent } = await createPaymentIntent({
       prisma,
       gateway,
@@ -422,6 +574,7 @@ test('Requirement C: refundFeeBearer is read from per-gateway config, defaulting
 
   const gateway = new FakeGateway('fake_pay_cfg', { feeBps: 250, fixedFeePiasters: 50 });
   const orderId = `${TEST_ORDER_PREFIX}cfg_cafe`;
+  await seedPendingCafeOrder(orderId, { subtotalPiasters: 10000, totalPiasters: 12000 });
   const { intent } = await createPaymentIntent({
     prisma,
     gateway,

@@ -50,6 +50,7 @@ function serializeLedgerRow(row) {
   return {
     id: row.id,
     orderId: row.orderId,
+    cafeId: row.cafeId,
     paymentIntentId: row.paymentIntentId,
     refundId: row.refundId || null,
     entryType: row.entryType,
@@ -73,6 +74,23 @@ async function hasCafeOrderRecordsTable(db) {
     SELECT to_regclass('public.cafe_order_records')::text AS tbl
   `;
   return Boolean(rows[0]?.tbl);
+}
+
+async function resolveOrderCafeContext(db, orderId) {
+  const orderRow = await db.order.findUnique({ where: { id: orderId } });
+  if (orderRow?.cafeId) {
+    return { cafeId: orderRow.cafeId, orderRow, orderRecord: null };
+  }
+
+  const hasRecordsTable = await hasCafeOrderRecordsTable(db);
+  const orderRecord = hasRecordsTable
+    ? await db.cafeOrderRecord.findUnique({ where: { id: orderId } })
+    : null;
+  if (orderRecord?.cafeId) {
+    return { cafeId: orderRecord.cafeId, orderRow: null, orderRecord };
+  }
+
+  throw new Error(`Cannot post payment ledger entries without a cafe for orderId=${orderId}`);
 }
 
 /**
@@ -178,6 +196,7 @@ export async function createPaymentIntent({
  */
 function buildPaidOrderLedgerRows({
   intent,
+  cafeId,
   gatewayTransactionId,
   gatewayEventId,
   gatewayFeePiasters,
@@ -191,6 +210,7 @@ function buildPaidOrderLedgerRows({
 
   const common = {
     orderId: intent.orderId,
+    cafeId,
     paymentIntentId: intent.id,
     refundId: null,
     currency: intent.currency,
@@ -343,6 +363,46 @@ export async function processPaymentWebhook({
       };
     }
 
+    const gwTxId = event.gatewayTransactionId || intent.gatewayTransactionId || event.gatewayIntentId;
+    if (incomingStatus === 'paid') {
+      const postedTransaction = await tx.ledgerEntry.findFirst({
+        where: {
+          gatewayName: gateway.name,
+          gatewayTransactionId: gwTxId,
+          entryType: 'customer_payment_received',
+        },
+        select: { id: true, orderId: true },
+      });
+      if (postedTransaction) {
+        await tx.paymentWebhookEvent.create({
+          data: {
+            gatewayName: gateway.name,
+            gatewayEventId: event.gatewayEventId,
+            gatewayTransactionId: gwTxId,
+            gatewayIntentId: event.gatewayIntentId,
+            eventType: event.eventType,
+            occurredAt,
+            payload: event.raw ?? rawPayload,
+            processingResult: 'duplicate_transaction',
+          },
+        });
+        const duplicateIntent = postedTransaction.orderId === intent.orderId
+          ? await tx.paymentIntent.update({
+              where: { id: intent.id },
+              data: { status: 'paid', gatewayTransactionId: gwTxId },
+            })
+          : intent;
+        return {
+          duplicate: true,
+          applied: false,
+          transactionAlreadyPosted: true,
+          processingResult: 'duplicate_transaction',
+          intent: serializeIntent(duplicateIntent),
+          gatewayEventId: event.gatewayEventId,
+        };
+      }
+    }
+
     try {
       await tx.paymentWebhookEvent.create({
         data: {
@@ -368,14 +428,63 @@ export async function processPaymentWebhook({
       throw error;
     }
 
-    const gwTxId = event.gatewayTransactionId || intent.gatewayTransactionId || event.gatewayIntentId;
-
     if (incomingStatus === 'paid') {
       const gwFee =
         event.gatewayFeePiasters !== undefined && event.gatewayFeePiasters !== null
           ? assertSafeNonNegativeInt(event.gatewayFeePiasters, 'gatewayFeePiasters')
           : toSafeNumber(intent.gatewayFeePiasters);
 
+      const { cafeId, orderRow, orderRecord } = await resolveOrderCafeContext(
+        tx,
+        intent.orderId,
+      );
+      const ledgerRows = buildPaidOrderLedgerRows({
+        intent,
+        cafeId,
+        gatewayTransactionId: gwTxId,
+        gatewayEventId: event.gatewayEventId,
+        gatewayFeePiasters: gwFee,
+      });
+      const insertResult = await tx.ledgerEntry.createMany({
+        data: ledgerRows,
+        skipDuplicates: true,
+      });
+      if (insertResult.count === 0) {
+        await tx.paymentWebhookEvent.update({
+          where: {
+            uq_payment_webhook_gateway_event: {
+              gatewayName: gateway.name,
+              gatewayEventId: event.gatewayEventId,
+            },
+          },
+          data: { processingResult: 'duplicate_transaction' },
+        });
+        const existingPosting = await tx.ledgerEntry.findFirst({
+          where: {
+            gatewayName: gateway.name,
+            gatewayTransactionId: gwTxId,
+            entryType: 'customer_payment_received',
+          },
+          select: { orderId: true },
+        });
+        const duplicateIntent = existingPosting?.orderId === intent.orderId
+          ? await tx.paymentIntent.update({
+              where: { id: intent.id },
+              data: { status: 'paid', gatewayTransactionId: gwTxId },
+            })
+          : intent;
+        return {
+          duplicate: true,
+          applied: false,
+          transactionAlreadyPosted: true,
+          processingResult: 'duplicate_transaction',
+          intent: serializeIntent(duplicateIntent),
+          gatewayEventId: event.gatewayEventId,
+        };
+      }
+      if (insertResult.count !== ledgerRows.length) {
+        throw new Error(`Incomplete ledger posting for gateway transaction ${gwTxId}`);
+      }
       const updatedIntent = await tx.paymentIntent.update({
         where: { id: intent.id },
         data: {
@@ -385,16 +494,7 @@ export async function processPaymentWebhook({
         },
       });
 
-      const ledgerRows = buildPaidOrderLedgerRows({
-        intent,
-        gatewayTransactionId: gwTxId,
-        gatewayEventId: event.gatewayEventId,
-        gatewayFeePiasters: gwFee,
-      });
-      await tx.ledgerEntry.createMany({ data: ledgerRows });
-
       // Update Order / CafeOrderRecord + emit OutboxEvent if an order record exists for this orderId.
-      const orderRow = await tx.order.findUnique({ where: { id: intent.orderId } });
       if (orderRow && orderRow.status === 'pending_payment') {
         await tx.order.update({
           where: { id: intent.orderId },
@@ -402,10 +502,6 @@ export async function processPaymentWebhook({
         });
       }
 
-      const hasRecordsTable = await hasCafeOrderRecordsTable(tx);
-      const orderRecord = hasRecordsTable
-        ? await tx.cafeOrderRecord.findUnique({ where: { id: intent.orderId } })
-        : null;
       if (orderRecord) {
         const nextState = orderRecord.state === 'pending_payment' ? 'pending' : orderRecord.state;
         const nextMeta = {
@@ -573,6 +669,8 @@ export async function refundOrderPayment({
 
     const cafePayableReduction = refundAmount - reversedCommission;
 
+    const { cafeId, orderRow, orderRecord } = await resolveOrderCafeContext(tx, orderId);
+
     const gwRefund = await gateway.refund({
       gatewayIntentId: locked.gateway_intent_id,
       gatewayTransactionId: locked.gateway_transaction_id,
@@ -588,6 +686,7 @@ export async function refundOrderPayment({
 
     const common = {
       orderId,
+      cafeId,
       paymentIntentId: locked.id,
       refundId,
       currency: locked.currency,
@@ -678,7 +777,6 @@ export async function refundOrderPayment({
     });
 
     if (nextStatus === 'refunded') {
-      const orderRow = await tx.order.findUnique({ where: { id: orderId } });
       if (orderRow && orderRow.status !== 'cancelled') {
         await tx.order.update({
           where: { id: orderId },
@@ -687,10 +785,6 @@ export async function refundOrderPayment({
       }
     }
 
-    const hasRecordsTable = await hasCafeOrderRecordsTable(tx);
-    const orderRecord = hasRecordsTable
-      ? await tx.cafeOrderRecord.findUnique({ where: { id: orderId } })
-      : null;
     if (orderRecord) {
       const nextMeta = {
         ...(orderRecord.metadata && typeof orderRecord.metadata === 'object' ? orderRecord.metadata : {}),
