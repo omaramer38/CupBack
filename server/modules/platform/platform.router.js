@@ -16,7 +16,7 @@ import {
   listPlatformCustomersForModeration,
   unblockCustomer,
 } from './customer-blocks.service.js';
-import { getPlatformOrderAnalytics } from '../../services/order-analytics.service.js';
+import { getPlatformOrderAnalytics, getCashLedgerReconciliation } from '../../services/order-analytics.service.js';
 import {
   ensureCafeReviewsSchema,
   getCafeReviewPage,
@@ -641,6 +641,15 @@ export async function handlePlatformRoute(req, res, pathname, method, body, sess
         filter: url.searchParams.get('filter') || 'all',
         limit: url.searchParams.get('limit') || 25,
         offset: url.searchParams.get('offset') || 0,
+      });
+      return sendJson(res, 200, { success: true, data });
+    }
+
+    if (pathname === '/api/platform/analytics/cash-reconciliation' && method === 'GET') {
+      const url = new URL(req.url, 'http://localhost');
+      const data = await getCashLedgerReconciliation(prisma, {
+        cafeId: url.searchParams.get('cafeId') || undefined,
+        limit: url.searchParams.get('limit') || 100,
       });
       return sendJson(res, 200, { success: true, data });
     }

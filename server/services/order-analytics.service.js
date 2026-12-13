@@ -327,3 +327,90 @@ export async function getPlatformOrderAnalytics(prisma, rawFilters = {}) {
     unpaidOrders,
   };
 }
+
+export async function getCashLedgerReconciliation(prisma, { cafeId = null, limit = 100 } = {}) {
+  const safeLimit = Math.max(1, Math.min(500, Number.parseInt(limit, 10) || 100));
+  const cleanCafeId = typeof cafeId === 'string' && cafeId.trim() ? cafeId.trim() : null;
+  const orderParams = cleanCafeId ? [cleanCafeId, safeLimit] : [safeLimit];
+  const orderCafeClause = cleanCafeId ? 'AND o."cafeId" = $1' : '';
+  const orderLimitParam = cleanCafeId ? '$2' : '$1';
+
+  const ledgerParams = cleanCafeId ? [cleanCafeId, safeLimit] : [safeLimit];
+  const ledgerCafeClause = cleanCafeId ? 'AND le.cafe_id = $1' : '';
+  const ledgerLimitParam = cleanCafeId ? '$2' : '$1';
+
+  const [missingLedgerOrders, orphanLedgerEntries] = await Promise.all([
+    prisma.$queryRawUnsafe(
+      `SELECT
+         o.id AS "orderId",
+         o."cafeId",
+         o.status,
+         o.payment_type AS "paymentType",
+         ROUND(o.total * 100)::int AS "totalPiasters",
+         o.commission_bps AS "commissionBps",
+         o."createdAt",
+         o."updatedAt"
+       FROM orders o
+       WHERE o.status = 'done'
+         AND o.payment_type = 'cash'
+         ${orderCafeClause}
+         AND NOT EXISTS (
+           SELECT 1
+           FROM ledger_entries le
+           WHERE le.order_id = o.id
+             AND le.gateway_name = 'cash'
+             AND le.entry_type = 'cash_commission_receivable'
+         )
+       ORDER BY o."updatedAt" DESC, o.id ASC
+       LIMIT ${orderLimitParam}`,
+      ...orderParams,
+    ),
+    prisma.$queryRawUnsafe(
+      `SELECT
+         le.id AS "ledgerEntryId",
+         le.order_id AS "orderId",
+         le.cafe_id AS "cafeId",
+         le.entry_type AS "entryType",
+         le.account,
+         le.amount_piasters::int AS "amountPiasters",
+         le.gateway_name AS "gatewayName",
+         o.status AS "orderStatus",
+         o.payment_type AS "orderPaymentType",
+         le.created_at AS "createdAt"
+       FROM ledger_entries le
+       LEFT JOIN orders o ON o.id = le.order_id
+       WHERE le.gateway_name = 'cash'
+         ${ledgerCafeClause}
+         AND (o.id IS NULL OR o.status <> 'done' OR o.payment_type <> 'cash')
+       ORDER BY le.created_at DESC, le.id ASC
+       LIMIT ${ledgerLimitParam}`,
+      ...ledgerParams,
+    ),
+  ]);
+
+  return {
+    ok: missingLedgerOrders.length === 0 && orphanLedgerEntries.length === 0,
+    missingLedgerOrders: missingLedgerOrders.map((r) => ({
+      orderId: r.orderId,
+      cafeId: r.cafeId,
+      status: r.status,
+      paymentType: r.paymentType,
+      totalPiasters: Number(r.totalPiasters || 0),
+      commissionBps: Number(r.commissionBps ?? 800),
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    })),
+    orphanLedgerEntries: orphanLedgerEntries.map((r) => ({
+      ledgerEntryId: r.ledgerEntryId,
+      orderId: r.orderId,
+      cafeId: r.cafeId,
+      entryType: r.entryType,
+      account: r.account,
+      amountPiasters: Number(r.amountPiasters || 0),
+      gatewayName: r.gatewayName,
+      orderStatus: r.orderStatus || null,
+      orderPaymentType: r.orderPaymentType || null,
+      createdAt: r.createdAt,
+    })),
+  };
+}

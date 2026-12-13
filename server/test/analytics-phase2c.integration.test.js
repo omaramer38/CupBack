@@ -415,6 +415,107 @@ test('Phase 2c: owner/admin analytics from ledger, role scoping, customer block,
     assert.equal(adminQueriesBefore, 5);
     assert.equal(adminQueriesAfter, 5);
     assert.ok(afterPlatform.totalOrders >= 1005);
+
+    // 7) Cash-ledger reconciliation: admin-only, catches missing ledger rows and orphan cash ledger entries
+    const ownerReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation`, {
+      headers: { Authorization: `Bearer ${ownerAToken}` },
+    });
+    assert.ok([401, 403].includes(ownerReconRes.status));
+    const baristaReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation`, {
+      headers: { Authorization: `Bearer ${baristaToken}` },
+    });
+    assert.ok([401, 403].includes(baristaReconRes.status));
+
+    const cafeReconId = `cafe_recon_${runId}`;
+    await db.$executeRawUnsafe(
+      `INSERT INTO cafes(id, name_ar, name_en, slug, area_id, phone_number, status, updated_at)
+       VALUES ($1, 'Recon Cafe', 'Recon Cafe', $2, $3, '01000000099', 'active', NOW())`,
+      cafeReconId,
+      `recon-cafe-${runId}`,
+      areaId,
+    );
+
+    const cleanReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation?cafeId=${encodeURIComponent(cafeReconId)}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(cleanReconRes.status, 200);
+    const cleanReconBody = await cleanReconRes.json();
+    assert.equal(cleanReconBody.data.ok, true);
+    assert.equal(cleanReconBody.data.missingLedgerOrders.length, 0);
+    assert.equal(cleanReconBody.data.orphanLedgerEntries.length, 0);
+
+    // Case A: done cash order whose ledger rows are deleted -> missingLedgerOrders catches it
+    const missingOrderId = `ord_missing_${runId}`;
+    await db.$executeRawUnsafe(
+      `INSERT INTO orders(
+        id, "cafeId", "customerName", "customerPhone", subtotal, total, "orderType", "paymentMethod",
+        fulfilment_type, payment_type, self_collect, commission_bps, status, "createdAt", "updatedAt"
+      ) VALUES (
+        $1, $2, 'Recon Cust', '201011111111', 100, 100, 'pickup', 'cash',
+        'in_cafe', 'cash', false, 800, 'done', NOW(), NOW()
+      )`,
+      missingOrderId,
+      cafeReconId,
+    );
+    await db.$executeRawUnsafe(
+      `INSERT INTO ledger_entries(
+        id, order_id, cafe_id, entry_type, account, amount_piasters, gateway_name, gateway_transaction_id, gateway_event_id, created_at
+      ) VALUES
+        ($1, $2, $3, 'cash_commission_receivable', 'cafe_receivable', 800, 'cash', $4, $5, NOW()),
+        ($6, $2, $3, 'cupback_commission', 'cupback_revenue', -800, 'cash', $4, $7, NOW())`,
+      randomUUID(),
+      missingOrderId,
+      cafeReconId,
+      `cash:${missingOrderId}`,
+      `ev_miss_1_${runId}`,
+      randomUUID(),
+      `ev_miss_2_${runId}`,
+    );
+
+    const beforeDeleteReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation?cafeId=${encodeURIComponent(cafeReconId)}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(beforeDeleteReconRes.status, 200);
+    const beforeDeleteReconBody = await beforeDeleteReconRes.json();
+    assert.equal(beforeDeleteReconBody.data.ok, true);
+
+    await db.$executeRawUnsafe(`DELETE FROM ledger_entries WHERE order_id = $1`, missingOrderId);
+
+    const afterDeleteReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation?cafeId=${encodeURIComponent(cafeReconId)}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(afterDeleteReconRes.status, 200);
+    const afterDeleteReconBody = await afterDeleteReconRes.json();
+    assert.equal(afterDeleteReconBody.data.ok, false);
+    assert.ok(afterDeleteReconBody.data.missingLedgerOrders.some((row) => row.orderId === missingOrderId));
+
+    // Case B (reverse): cash ledger entries with no matching done cash order -> orphanLedgerEntries catches both
+    const orphanOrderId = `ord_orphan_${runId}`;
+    await db.$executeRawUnsafe(
+      `INSERT INTO ledger_entries(
+        id, order_id, cafe_id, entry_type, account, amount_piasters, gateway_name, gateway_transaction_id, gateway_event_id, created_at
+      ) VALUES
+        ($1, $2, $3, 'cash_commission_receivable', 'cafe_receivable', 800, 'cash', $4, $5, NOW()),
+        ($6, $7, $3, 'cupback_commission', 'cupback_revenue', -800, 'cash', $8, $9, NOW())`,
+      randomUUID(),
+      o3,
+      cafeReconId,
+      `cash:${o3}`,
+      `ev_orph_1_${runId}`,
+      randomUUID(),
+      orphanOrderId,
+      `cash:${orphanOrderId}`,
+      `ev_orph_2_${runId}`,
+    );
+
+    const orphanReconRes = await fetch(`${baseUrl}/api/platform/analytics/cash-reconciliation?cafeId=${encodeURIComponent(cafeReconId)}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(orphanReconRes.status, 200);
+    const orphanReconBody = await orphanReconRes.json();
+    assert.equal(orphanReconBody.data.ok, false);
+    assert.ok(orphanReconBody.data.orphanLedgerEntries.some((row) => row.orderId === o3));
+    assert.ok(orphanReconBody.data.orphanLedgerEntries.some((row) => row.orderId === orphanOrderId));
   } finally {
     if (serverChild && serverChild.exitCode === null) serverChild.kill();
     await db?.$disconnect().catch(() => {});
