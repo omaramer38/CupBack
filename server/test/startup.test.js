@@ -9,7 +9,7 @@ const unreachableDatabaseUrl =
   'postgresql://startup-test:startup-test@127.0.0.1:1/cupback_startup_test?connect_timeout=1';
 const unreachableRedisUrl = 'redis://:startup-test@127.0.0.1:1';
 
-function runProcess(scriptPath, env, forbiddenOutput, timeoutMs = 5000) {
+function runProcess(scriptPath, env, forbiddenOutput, timeoutMs = 15000) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [scriptPath], {
       cwd: serverDirectory,

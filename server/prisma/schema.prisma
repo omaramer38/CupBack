@@ -1469,3 +1469,75 @@ model PlatformCategory {
   @@index([scope, isActive, displayOrder], name: "idx_platform_categories_scope_order")
   @@map("platform_categories")
 }
+
+// ============================================================================
+// 11. DOUBLE-ENTRY PAYMENT LEDGER & GATEWAY RECONCILIATION (Phase 1a)
+// ============================================================================
+
+model PaymentIntent {
+  id                    String   @id @default(uuid())
+  orderId               String   @map("order_id") @db.VarChar(120)
+  idempotencyKey        String   @map("idempotency_key") @db.VarChar(120)
+  gatewayName           String   @map("gateway_name") @db.VarChar(50)
+  gatewayIntentId       String   @map("gateway_intent_id") @db.VarChar(120)
+  gatewayTransactionId  String?  @map("gateway_transaction_id") @db.VarChar(120)
+  amountPiasters        BigInt   @map("amount_piasters")
+  itemsSubtotalPiasters BigInt   @map("items_subtotal_piasters")
+  deliveryFeePiasters   BigInt   @default(0) @map("delivery_fee_piasters")
+  commissionPiasters    BigInt   @default(0) @map("commission_piasters")
+  gatewayFeePiasters    BigInt   @default(0) @map("gateway_fee_piasters")
+  refundedPiasters      BigInt   @default(0) @map("refunded_piasters")
+  currency              String   @default("EGP") @db.VarChar(5)
+  status                String   @default("pending") @db.VarChar(30)
+  metadata              Json     @default("{}") @db.JsonB
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  ledgerEntries LedgerEntry[]
+
+  @@unique([orderId, idempotencyKey], name: "uq_payment_intent_order_idempotency")
+  @@unique([gatewayName, gatewayIntentId], name: "uq_payment_intent_gateway_id")
+  @@index([orderId], name: "idx_payment_intents_order")
+  @@index([status, createdAt], name: "idx_payment_intents_status_created")
+  @@map("payment_intents")
+}
+
+model PaymentWebhookEvent {
+  id                   String   @id @default(uuid())
+  gatewayName          String   @map("gateway_name") @db.VarChar(50)
+  gatewayEventId       String   @map("gateway_event_id") @db.VarChar(120)
+  gatewayTransactionId String?  @map("gateway_transaction_id") @db.VarChar(120)
+  gatewayIntentId      String?  @map("gateway_intent_id") @db.VarChar(120)
+  eventType            String   @map("event_type") @db.VarChar(60)
+  occurredAt           DateTime @map("occurred_at") @db.Timestamptz(6)
+  payload              Json     @db.JsonB
+  processingResult     String   @map("processing_result") @db.VarChar(40)
+  processedAt          DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@unique([gatewayName, gatewayEventId], name: "uq_payment_webhook_gateway_event")
+  @@index([gatewayName, gatewayIntentId], name: "idx_payment_webhooks_intent")
+  @@map("payment_webhook_events")
+}
+
+model LedgerEntry {
+  id                   String   @id @default(uuid())
+  orderId              String   @map("order_id") @db.VarChar(120)
+  paymentIntentId      String?  @map("payment_intent_id")
+  refundId             String?  @map("refund_id") @db.VarChar(120)
+  entryType            String   @map("entry_type") @db.VarChar(60)
+  account              String   @db.VarChar(60)
+  amountPiasters       BigInt   @map("amount_piasters")
+  currency             String   @default("EGP") @db.VarChar(5)
+  gatewayName          String   @map("gateway_name") @db.VarChar(50)
+  gatewayTransactionId String   @map("gateway_transaction_id") @db.VarChar(120)
+  gatewayEventId       String   @map("gateway_event_id") @db.VarChar(120)
+  metadata             Json     @default("{}") @db.JsonB
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  paymentIntent PaymentIntent? @relation(fields: [paymentIntentId], references: [id], onDelete: Restrict)
+
+  @@index([orderId, createdAt], name: "idx_ledger_entries_order")
+  @@index([gatewayName, gatewayTransactionId], name: "idx_ledger_entries_gateway_tx")
+  @@index([gatewayName, gatewayEventId], name: "idx_ledger_entries_gateway_event")
+  @@map("ledger_entries")
+}
