@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "129661242306",
+    "project_id": "cupback-99607",
+    "storage_bucket": "cupback-99607.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:129661242306:android:0cd119aaf6fe9c71a8a45b",
+        "android_client_info": {
+          "package_name": "com.cupback.cupback_mobile"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAWMzw03NvEu8jPYy4l7PELiWjFiTM1o-c"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
